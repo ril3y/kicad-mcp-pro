@@ -40,11 +40,15 @@ from .project_spec import (
     _infer_design_intent_from_board,
     _normalize_design_intent,
     _render_design_intent,
-    _render_project_spec_resolution,
-    load_design_intent,
     resolve_design_intent,
     save_design_intent,
     validate_design_intent,
+)
+from .project_spec import (
+    _render_project_spec_resolution as _render_project_spec_resolution,
+)
+from .project_spec import (
+    load_design_intent as load_design_intent,
 )
 from .project_workflow import _next_action_payload as _next_action_payload  # re-export
 from .router import TOOL_CATEGORIES, available_profiles

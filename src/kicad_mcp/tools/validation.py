@@ -20,17 +20,28 @@ from .gates import GateOutcome, GateStatus, _combined_status
 from .metadata import headless_compatible
 from .schematic_transfer import _collect_schematic_components, _export_schematic_net_map
 from .validation_placement import PlacementAnalysis as PlacementAnalysis  # re-export
-from .validation_placement import _format_placement_score, _placement_analysis
+from .validation_placement import (
+    _format_placement_score as _format_placement_score,
+)
+from .validation_placement import (
+    _placement_analysis as _placement_analysis,
+)
 from .validation_reports import (
-    _entries,
+    _entries as _entries,
+)
+from .validation_reports import (
     _erc_violations,
     _format_grouped,
     _format_violations,
-    _item_texts,
     _mentions,
-    _run_drc_report,
     _run_erc_report,
     _type_breakdown,
+)
+from .validation_reports import (
+    _item_texts as _item_texts,
+)
+from .validation_reports import (
+    _run_drc_report as _run_drc_report,
 )
 
 
