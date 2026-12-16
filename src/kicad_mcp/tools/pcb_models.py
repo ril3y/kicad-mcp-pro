@@ -65,31 +65,51 @@ def _target_board(pcb_path: str) -> Path:
     return path
 
 
+def _document_path(document: Any) -> Path | None:  # noqa: ANN401
+    """Full path of the board a KiCad DocumentSpecifier names, or None if it does not."""
+    folder = str(getattr(getattr(document, "project", None), "path", "") or "")
+    name = str(getattr(document, "board_filename", "") or "")
+    return Path(folder) / name if folder.strip() and name else None
+
+
 def _open_board_for(path: Path) -> Any | None:  # noqa: ANN401 - kipy Board
-    """The board open in KiCad if it is ``path``, else None (the file may be edited).
+    """The board open in KiCad if it is the file ``path``, else None (edit the file).
 
-    Raises ``ValueError`` when KiCad has a board open that cannot be told apart from
-    the configured one, or when ``path`` is locked by a KiCad that is not the one this
-    server talks to: editing the file then could be undone by KiCad's next save.
+    Raises ``ValueError`` when that cannot be told safely: KiCad did not say which
+    board it has open, it has ``path`` open but it is not the configured board (live
+    edits go to the configured one), the open board could not be reached, or another
+    KiCad holds ``path``'s lock file. Editing the file then could be undone by KiCad.
     """
-    from ..connection import open_board_relation
-    from ..ipc.project_match import lock_file
+    from ..config import get_config
+    from ..ipc.open_documents import open_documents
+    from ..ipc.project_match import lock_file, same_file
 
-    relation = open_board_relation()
-    if relation == "unknown":
+    documents = open_documents("board")
+    if documents is None:
         raise ValueError(
-            "KiCad has a board open that cannot be told apart from the configured one; "
-            "close it or call kicad_set_project() for it."
+            "KiCad did not say which board it has open, so it cannot be told whether "
+            f"{path.name} is open there. Try again, or close the board in KiCad."
         )
-    if relation in ("same", "unconfigured"):
+    open_paths = [_document_path(document) for document in documents]
+    if None in open_paths:
+        raise ValueError("KiCad did not say which board file it has open.")
+    if any(same_file(open_path, path) for open_path in open_paths if open_path):
+        configured = get_config().pcb_file
+        if configured is None or not same_file(path, Path(configured)):
+            raise ValueError(
+                f"{path} is open in KiCad but is not the configured board; call "
+                "kicad_set_project() for it first."
+            )
         try:
             board = get_board()
-            if Path(str(board.name)).name == path.name:
-                return board
-        except (KiCadConnectionError, OSError) as exc:
-            logger.debug("board_not_open", error=str(exc))
-        except Exception as exc:  # noqa: BLE001 - an unreadable name is not a match
-            logger.debug("board_name_unavailable", error=str(exc))
+            live = _document_path(board.document)
+        except (KiCadConnectionError, OSError, AttributeError) as exc:
+            raise ValueError(
+                f"{path.name} is open in KiCad, but the board could not be reached: {exc}"
+            ) from exc
+        if live is None or not same_file(live, path):
+            raise ValueError(f"KiCad's open board changed while reading {path.name}.")
+        return board
     if lock_file(path).exists():
         raise ValueError(
             f"{path.name} is open in a KiCad this server cannot edit through (its lock file "
@@ -190,7 +210,9 @@ def _remap_keeps_everything(
 def _setting_keeps_everything(variable: str, folder: Path, paths: Iterable[str]) -> bool:
     """Whether setting ``variable`` to ``folder`` would make every path under it resolve."""
     prefix = f"${{{variable}}}/"
-    under = [path[len(prefix) :] for path in paths if path.startswith(prefix)]
+    # KiCad accepts either separator, so a backslash path is under the variable too.
+    normalised = (path.replace("\\", "/") for path in paths)
+    under = [path[len(prefix) :] for path in normalised if path.startswith(prefix)]
     return bool(under) and all((folder / rest).is_file() for rest in under)
 
 

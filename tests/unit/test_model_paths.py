@@ -248,7 +248,16 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
         yield board
 
     monkeypatch.setattr(pcb_models, "get_board", lambda: board)
-    monkeypatch.setattr("kicad_mcp.connection.open_board_relation", lambda: "same")
+    from types import SimpleNamespace
+
+    board.document = SimpleNamespace(  # type: ignore[attr-defined]
+        project=SimpleNamespace(path=f"{sample_project}/", name="demo"),
+        board_filename="demo.kicad_pcb",
+    )
+    monkeypatch.setattr(
+        "kicad_mcp.ipc.open_documents.open_documents",
+        lambda kind, **_: [board.document],  # type: ignore[attr-defined]
+    )
     monkeypatch.setattr(pcb_models, "board_transaction", transaction)
     file_before = (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8")
     server = build_server("full")
@@ -408,3 +417,70 @@ def test_report_asks_for_the_setting_when_no_variable_points_at_the_folder(
     assert "Preferences > Configure Paths" in text
     assert "pcb_remap_3d_models(" not in text
     assert "Still not found" not in text
+
+
+def _listing(folder: Path, name: str = "demo.kicad_pcb") -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        project=SimpleNamespace(path=f"{folder}/", name="demo"), board_filename=name
+    )
+
+
+def test_a_same_named_board_in_another_folder_is_not_the_open_one(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex: archive/demo.kicad_pcb must not select the open root demo.kicad_pcb."""
+    from kicad_mcp.tools import pcb_models
+
+    archive = sample_project / "archive"
+    archive.mkdir()
+    (archive / "demo.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "kicad_mcp.ipc.open_documents.open_documents",
+        lambda kind, **_: [_listing(sample_project)],
+    )
+    monkeypatch.setattr(
+        pcb_models, "get_board", lambda: pytest.fail("the open board must not be used")
+    )
+
+    assert pcb_models._open_board_for(archive / "demo.kicad_pcb") is None  # edit that file
+
+
+@pytest.mark.parametrize("failure", ["unknown", "second_lookup", "not_configured"])
+def test_the_model_tools_never_fall_back_to_the_file_when_the_board_may_be_open(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from kicad_mcp.connection import KiCadConnectionError
+    from kicad_mcp.tools import pcb_models
+
+    target = sample_project / "demo.kicad_pcb"
+    listing = None if failure == "unknown" else [_listing(sample_project)]
+    monkeypatch.setattr("kicad_mcp.ipc.open_documents.open_documents", lambda kind, **_: listing)
+
+    def get_board() -> object:
+        raise KiCadConnectionError("timed out")
+
+    monkeypatch.setattr(pcb_models, "get_board", get_board)
+    if failure == "not_configured":
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            "kicad_mcp.config.get_config",
+            lambda: SimpleNamespace(pcb_file=sample_project / "other.kicad_pcb"),
+        )
+
+    with pytest.raises(ValueError):
+        pcb_models._open_board_for(target)
+
+
+def test_preferences_advice_counts_backslash_paths_under_the_variable(tmp_path: Path) -> None:
+    """Codex: ${VAR}\\b.step was skipped, so a setting that breaks it was suggested."""
+    from kicad_mcp.tools import pcb_models
+
+    (tmp_path / "a.step").write_text("", encoding="utf-8")
+    paths = ["${KICAD9_3DMODEL_DIR}/a.step", "${KICAD9_3DMODEL_DIR}\\b.step"]
+
+    assert not pcb_models._setting_keeps_everything("KICAD9_3DMODEL_DIR", tmp_path, paths)
+    (tmp_path / "b.step").write_text("", encoding="utf-8")
+    assert pcb_models._setting_keeps_everything("KICAD9_3DMODEL_DIR", tmp_path, paths)

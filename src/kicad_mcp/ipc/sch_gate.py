@@ -354,37 +354,17 @@ def _has_open_schematic(kicad_factory: _KiCadFactory | None = None) -> bool:
     return bool(docs)
 
 
-def schematic_may_be_open(kicad_factory: _KiCadFactory | None = None) -> bool:
+def schematic_may_be_open() -> bool:
     """False only when KiCad is known to have no schematic open.
 
-    That is when nothing answers on its socket, or when it answers that no schematic
-    is open. A KiCad that answers with an error, or not at all after connecting, may
-    still have the schematic open, so a file edit then could be undone by its next
-    save.
+    That is when nothing listens on KiCad's socket, or when it lists no open
+    schematic. A KiCad that answers with an error, or not in time, may still have the
+    schematic open, so a file edit then could be undone by its next save.
     """
-    from ._master_client import ConnectionError as IPCConnectionError
-    from ._master_client import MasterKiCadClient
+    from .open_documents import open_documents
 
-    factory: _KiCadFactory = kicad_factory or MasterKiCadClient
-    try:
-        from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
-            GetOpenDocuments,
-            GetOpenDocumentsResponse,
-        )
-        from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
-
-        command = GetOpenDocuments()
-        command.type = DocumentType.DOCTYPE_SCHEMATIC
-        response = factory().send(command, GetOpenDocumentsResponse)
-    except IPCConnectionError as exc:
-        if str(exc).startswith("Failed to connect"):
-            return False
-        logger.info("schematic_open_probe_unanswered", error=str(exc))
-        return True
-    except Exception as exc:  # noqa: BLE001 - an error answer is not "closed"
-        logger.info("schematic_open_probe_failed", error_type=type(exc).__name__)
-        return True
-    return bool(list(response.documents))
+    documents = open_documents("schematic")
+    return documents is None or bool(documents)
 
 
 def check_ipc_gate(

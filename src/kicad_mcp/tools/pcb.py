@@ -694,11 +694,22 @@ def _live_board_matches_configured(pcb_path: Path) -> bool:
 
 
 def _board_is_open() -> bool:
-    """True unless the configured board is known not to be open in KiCad.
+    """Whether the configured board can be read and edited live through KiCad."""
+    try:
+        get_board()
+    except (KiCadConnectionError, OSError) as exc:
+        logger.debug("board_not_open", error=str(exc))
+        return False
+    return True
 
-    A file-based edit may only write the board when KiCad is closed or positively has
-    another file open, and no KiCad holds the board's lock file. An open board that
-    cannot be told apart from the configured one counts as open.
+
+def _board_file_may_be_open() -> bool:
+    """True unless the configured board file is known not to be open in a KiCad.
+
+    A file-based edit may only write the board when KiCad is not running, lists no
+    board, or positively has another file open, and no KiCad holds the board's lock
+    file. A board that cannot be told apart from the configured one, or a KiCad that
+    does not answer, counts as open: its next save would undo the edit.
     """
     from ..connection import open_board_relation
     from ..ipc.project_match import lock_file
@@ -835,7 +846,7 @@ def _collect_occupied_boxes(
 
 
 def _guard_file_based_board_edit(operation: str, allow_open_board: bool) -> str | None:
-    if _board_is_open() and not allow_open_board:
+    if _board_file_may_be_open() and not allow_open_board:
         return (
             f"Refusing file-based {operation} while a board is open in KiCad. "
             "Close the board first, or rerun with allow_open_board=True if you want "

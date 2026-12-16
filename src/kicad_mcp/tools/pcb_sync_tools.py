@@ -20,7 +20,7 @@ from .pcb import (
     _allocate_pcb_net_codes,
     _assign_pad_nets,
     _auto_place_force_directed_board_file,
-    _board_is_open,
+    _board_file_may_be_open,
     _diff_pcb_against_netlist,
     _format_pcb_netlist_diff_report,
     _get_pcb_file_for_sync,
@@ -330,7 +330,7 @@ def register(mcp: FastMCP) -> None:
             force=force,
             auto_place=auto_place,
         )
-        if _board_is_open() and not payload.allow_open_board:
+        if _board_file_may_be_open() and not payload.allow_open_board:
             return (
                 "Refusing file-based PCB sync while a board is open in KiCad. "
                 "Close the board first, or rerun with allow_open_board=True if you want "

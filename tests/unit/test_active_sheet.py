@@ -837,23 +837,13 @@ async def test_a_kicad_that_failed_the_live_checks_still_blocks_the_file_edit(
     monkeypatch: pytest.MonkeyPatch, probe: str
 ) -> None:
     """Codex: an old KiCad or a failed probe is not "offline"; it may hold the schematic."""
-    from kicad_mcp.ipc._master_client import ApiError
-    from kicad_mcp.ipc._master_client import ConnectionError as IPCConnectionError
 
     def route(reference: str, field: str, value: str) -> dict[str, Any]:
         raise sch_gate.SchematicIPCRequiredError("KiCad IPC version does not contain the fix")
 
     file_edits, reloads = _tool_harness(monkeypatch, route)
-
-    class Probe:
-        def send(self, command: object, response_cls: type) -> object:
-            if probe == "error_answer":
-                raise ApiError("KiCad returned error: AS_UNHANDLED")
-            if probe == "no_answer":
-                raise IPCConnectionError("IPC exchange failed: timed out")
-            raise IPCConnectionError("Failed to connect to KiCad at ipc:///x: refused")
-
-    monkeypatch.setattr("kicad_mcp.ipc._master_client.MasterKiCadClient", Probe)
+    listing = {"error_answer": None, "no_answer": None, "closed": []}[probe]
+    monkeypatch.setattr("kicad_mcp.ipc.open_documents.open_documents", lambda kind, **_: listing)
     runtime_gate.set_active_sheet("/")
     text = await _update("R1")
 

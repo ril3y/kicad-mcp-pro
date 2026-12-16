@@ -13,12 +13,7 @@ from kipy.kicad import KiCad
 
 from . import kipy_compat
 from .config import get_config
-from .errors import (
-    KiCadBoardNotOpenError,
-    KiCadConnectionTimeoutError,
-    KiCadMcpError,
-    KiCadNotRunningError,
-)
+from .errors import KiCadBoardNotOpenError, KiCadMcpError, KiCadNotRunningError
 from .kicad.session import KiCadSession
 
 kipy_compat.install()
@@ -92,53 +87,27 @@ def get_board() -> Board:
     return board
 
 
-def _shows_no_board_open(exc: BaseException) -> bool:
-    """Whether ``exc`` (or what caused it) proves KiCad has no board open.
-
-    True when nothing answers on the socket or KiCad answers that no PCB is open. A
-    timeout or a busy KiCad proves nothing: it may be working on the board right now.
-    """
-    seen: BaseException | None = exc
-    while seen is not None:
-        text = str(seen)
-        if isinstance(seen, KiCadConnectionTimeoutError) or "busy" in text.casefold():
-            return False
-        # Exactly the session's "nothing answered" error: KiCadConnectionError and the
-        # timeout error subclass it but say nothing about whether a board is open.
-        if type(seen) is KiCadNotRunningError:
-            return True
-        if (
-            text.startswith(("Failed to connect", "Could not connect to KiCad IPC API. Make"))
-            or "no PCB is open" in text
-        ):
-            return True
-        seen = seen.__cause__
-    return False
-
-
 def open_board_relation() -> str:
     """How the board KiCad has open relates to the configured one.
 
-    "closed" when KiCad is not running or has no board open; otherwise
-    :func:`~kicad_mcp.ipc.project_match.document_relation`'s answer ("same",
-    "different", "unknown" or "unconfigured"). Only nothing answering on KiCad's socket,
-    or KiCad answering that no PCB is open, counts as closed: a busy, slow or failing
-    KiCad may still have the board open.
+    "closed" when nothing listens on KiCad's socket or KiCad lists no open board;
+    otherwise :func:`~kicad_mcp.ipc.project_match.document_relation`'s answer for the
+    board it lists ("same", "different", "unknown" or "unconfigured"). A KiCad that
+    answers with an error, or not in time, is "unknown": it may have the board open.
     """
+    from .ipc.open_documents import open_documents
     from .ipc.project_match import document_relation
 
-    try:
-        board = _open_board()
-    except (KiCadMcpError, OSError) as exc:
-        closed = _shows_no_board_open(exc)
-        logger.debug("open_board_relation", closed=closed, error=str(exc))
-        return "closed" if closed else "unknown"
-    try:
-        document = board.document
-    except AttributeError:
-        document = None
-    relation, _reason = document_relation(document, editor="PCB editor")
-    return relation
+    documents = open_documents("board")
+    if documents is None:
+        return "unknown"
+    if not documents:
+        return "closed"
+    relations = {document_relation(d, editor="PCB editor")[0] for d in documents}
+    for relation in ("same", "unknown", "unconfigured"):
+        if relation in relations:
+            return relation
+    return "different"
 
 
 def _open_board() -> Board:

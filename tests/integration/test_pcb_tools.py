@@ -650,7 +650,12 @@ async def test_pcb_sync_from_schematic_adds_missing_footprints(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map",
@@ -724,7 +729,12 @@ async def test_pcb_sync_from_schematic_refuses_when_board_is_open(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: True)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: True, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: True, raising=False
+        )
     server = build_server("pcb")
 
     result = await call_tool_text(server, "pcb_sync_from_schematic", {})
@@ -739,7 +749,12 @@ async def test_pcb_sync_from_schematic_blocks_on_dirty_schematic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     monkeypatch.setattr(
         "kicad_mcp.tools.validation._evaluate_schematic_gate",
         lambda: GateOutcome(
@@ -777,7 +792,12 @@ async def test_pcb_sync_from_schematic_force_overrides_pre_sync_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     monkeypatch.setattr(
         "kicad_mcp.tools.validation._evaluate_schematic_gate",
         lambda: GateOutcome(
@@ -833,7 +853,12 @@ async def test_pcb_sync_from_schematic_deduplicates_multi_unit_references(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map", lambda: ({}, "")
@@ -886,7 +911,12 @@ async def test_pcb_sync_from_schematic_reports_mismatches_without_replacing(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map", lambda: ({}, "")
@@ -957,7 +987,12 @@ async def test_pcb_sync_from_schematic_reports_partial_transfer_quality(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map",
@@ -1017,7 +1052,12 @@ async def test_pcb_transfer_quality_gate_passes_for_clean_sync(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map",
@@ -1077,7 +1117,12 @@ async def test_pcb_transfer_quality_gate_flags_pad_net_mismatch(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map",
@@ -1141,7 +1186,12 @@ async def test_pcb_sync_from_schematic_replaces_mismatched_footprints_in_place(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map", lambda: ({}, "")
@@ -1212,7 +1262,12 @@ async def test_pcb_sync_from_schematic_avoids_simple_footprint_overlap(
 ) -> None:
     _allow_schematic_sync(monkeypatch)
     for _module in ("pcb", "pcb_sync_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     for _module in ("pcb", "pcb_sync_tools"):
         monkeypatch.setattr(
             f"kicad_mcp.tools.{_module}._export_schematic_net_map", lambda: ({}, "")
@@ -1428,7 +1483,12 @@ async def test_pcb_add_mounting_holes_appends_custom_footprints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for _module in ("pcb", "pcb_feature_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     server = build_server("pcb")
 
     result = await call_tool_text(server, "pcb_add_mounting_holes", {})
@@ -1446,7 +1506,12 @@ async def test_pcb_add_fiducial_marks_appends_custom_footprints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for _module in ("pcb", "pcb_feature_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     server = build_server("pcb")
 
     result = await call_tool_text(server, "pcb_add_fiducial_marks", {"count": 3})
@@ -1740,7 +1805,12 @@ async def test_pcb_set_stackup_persists_file_and_supports_impedance_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for _module in ("pcb", "pcb_read_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     server = build_server("pcb")
     await call_tool_text(server, "kicad_set_project", {"project_dir": str(sample_project)})
 
@@ -1900,7 +1970,12 @@ async def test_pcb_get_footprints_and_pads_read_headless_from_configured_pcb(
     # @ (x, y) mm layer=..." for footprints, same "ref:pad net=... @ pos"
     # for pads, with board-absolute coordinates (not footprint-local).
     for _module in ("pcb", "pcb_read_tools"):
-        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._board_is_open", lambda: False)
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_is_open", lambda: False, raising=False
+        )
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{_module}._board_file_may_be_open", lambda: False, raising=False
+        )
     pcb_file = sample_project / "demo.kicad_pcb"
     pcb_file.write_text(
         "\n".join(
