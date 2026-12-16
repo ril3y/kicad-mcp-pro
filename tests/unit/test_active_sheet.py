@@ -388,3 +388,54 @@ def test_delete_items_counts_only_what_kicad_confirms(monkeypatch: pytest.Monkey
     )
     assert empty["wires"] == 0
     assert empty["failed"] == ["wire (1, 2) - (3, 4): not confirmed by KiCad"]
+
+
+class _NestedWithTopPower(_NestedClient):
+    """_NestedClient plus a /Power/ sheet directly under the root."""
+
+    def send(self, command: object, response_cls: type) -> object:
+        response = super().send(command, response_cls)
+        power = response.top_level_sheets[0].children.add()  # type: ignore[attr-defined]
+        power.name = "Power"
+        power.path.path_human_readable = "/Power/"
+        power.path.path.add().value = "root-id"
+        power.path.path.add().value = "top-power-id"
+        return response
+
+
+def test_bare_name_is_matched_by_name_only_and_must_be_unique() -> None:
+    # A bare "Power" must not quietly pick /Power/ over /A/Power/ and /B/Power/.
+    runtime_gate.set_active_sheet("Power")
+    with pytest.raises(SchematicIPCRequiredError, match="names 3 sheets"):
+        runtime_gate._target_document(_NestedWithTopPower(), [_document()])
+    runtime_gate.set_active_sheet("/Power/")
+    target = runtime_gate._target_document(_NestedWithTopPower(), [_document()])
+    assert [p.value for p in target.sheet_path.path] == ["root-id", "top-power-id"]
+
+
+def test_sheet_pins_refuse_before_reading_when_no_root_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    class Client(_NestedClient):
+        def send(self, command: object, response_cls: type) -> object:
+            from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+                GetOpenDocumentsResponse,
+            )
+
+            name = type(command).__name__
+            sent.append(name)
+            if name == "GetOpenDocuments":
+                reply = GetOpenDocumentsResponse()
+                reply.documents.add().CopyFrom(_child_document())
+                return reply
+            return super().send(command, response_cls)
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    with pytest.raises(SchematicIPCRequiredError, match="root sheet"):
+        runtime_gate.route_schematic_add_sheet_pins(
+            "A", [{"name": "X"}], kicad_factory=lambda: Client(root=False)
+        )
+    assert "GetItems" not in sent
+    assert "UpdateItems" not in sent

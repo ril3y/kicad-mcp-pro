@@ -448,26 +448,37 @@ def list_sheet_paths(client: Any, document: Any) -> list[tuple[str, str, Any]]: 
 
 
 def _target_document(client: Any, docs: list[Any]) -> Any:  # noqa: ANN401
-    """Return the open schematic document, pointed at the active sheet when one is set.
+    """Return the open schematic document, pointed at the active sheet (root if none).
 
-    Every caller writes to the sheet this returns, so it never guesses: the document
-    KiCad reports points at whichever sheet was edited last, and falling back to it
-    could send a destructive edit (clear-all, delete) to the wrong sheet. The sheet is
-    always named outright from the hierarchy, or this raises.
-
-    The active sheet resolves as a path when it contains a "/" ("/Power/", "A/Power"):
-    exactly, never by its last part. Otherwise it is a top-level path or a sheet name,
-    and a name shared by several sheets is refused as ambiguous.
+    Every caller writes to the sheet this returns, so it never guesses; see
+    :func:`_resolve_sheet`.
     """
-    doc = docs[0]
-    active = get_active_sheet()
+    return _resolve_sheet(client, docs[0], get_active_sheet())
+
+
+def _root_document(client: Any, docs: list[Any]) -> Any:  # noqa: ANN401
+    """Return the open schematic document pointed at the root sheet, whatever is active."""
+    return _resolve_sheet(client, docs[0], "")
+
+
+def _resolve_sheet(client: Any, doc: Any, sheet: str) -> Any:  # noqa: ANN401
+    """Return a copy of ``doc`` pointed at ``sheet``, named outright from the hierarchy.
+
+    The document KiCad reports points at whichever sheet was edited last, and falling
+    back to it could send a destructive edit (clear-all, delete) to the wrong sheet, so
+    this raises rather than guess.
+
+    ``sheet`` is "" for the root. With a "/" in it ("/Power/", "A/Power") it is a path,
+    matched exactly, never by its last part. Without one it is a sheet name, and a name
+    shared by several sheets is refused as ambiguous.
+    """
     try:
         paths = list_sheet_paths(client, doc)
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a refusal
         logger.warning("schematic_sheet_lookup_failed", error=str(exc))
         raise SchematicIPCRequiredError(
             f"Could not list the schematic's sheets to find the "
-            f"{'root sheet' if not active else repr(active) + ' sheet'}, so nothing was "
+            f"{'root sheet' if not sheet else repr(sheet) + ' sheet'}, so nothing was "
             f"changed: {exc}"
         ) from exc
 
@@ -477,7 +488,7 @@ def _target_document(client: Any, docs: list[Any]) -> Any:  # noqa: ANN401
         target.sheet_path.CopyFrom(sheet_path)
         return target
 
-    if not active:
+    if not sheet:
         for human_path, _name, sheet_path in paths:
             if human_path == "/":
                 return pointed_at(sheet_path)
@@ -487,23 +498,22 @@ def _target_document(client: Any, docs: list[Any]) -> Any:  # noqa: ANN401
             "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."
         )
 
-    wanted = active.strip("/").casefold()
-    is_path = "/" in active.strip() and wanted != ""
-    by_path = [(h, sp) for h, _n, sp in paths if h.strip("/").casefold() == wanted]
-    if by_path:
-        return pointed_at(by_path[0][1])
-    if not is_path:
-        by_name = [(h, sp) for h, n, sp in paths if n.casefold() == wanted]
-        if len(by_name) == 1:
-            return pointed_at(by_name[0][1])
-        if len(by_name) > 1:
-            choices = ", ".join(h for h, _sp in by_name)
-            raise SchematicIPCRequiredError(
-                f"Active sheet {active!r} names {len(by_name)} sheets ({choices}). "
-                "Call sch_set_active_sheet() with the full path of one of them."
-            )
+    if "/" in sheet:
+        wanted_path = sheet.strip().strip("/").casefold()
+        hits = [(h, sp) for h, _n, sp in paths if h.strip("/").casefold() == wanted_path]
+    else:
+        wanted_name = sheet.strip().casefold()
+        hits = [(h, sp) for h, n, sp in paths if n.casefold() == wanted_name]
+    if len(hits) == 1:
+        return pointed_at(hits[0][1])
+    if len(hits) > 1:
+        choices = ", ".join(h for h, _sp in hits)
+        raise SchematicIPCRequiredError(
+            f"Sheet {sheet!r} names {len(hits)} sheets ({choices}). "
+            "Call sch_set_active_sheet() with the full path of one of them."
+        )
     raise SchematicIPCRequiredError(
-        f"Active sheet {active!r} was not found in the open schematic. "
+        f"Sheet {sheet!r} was not found in the open schematic. "
         "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."
     )
 
@@ -629,12 +639,8 @@ def route_schematic_add_sheet_pins(
     docs = list(client.send(docs_req, GetOpenDocumentsResponse).documents)
     if not docs:
         raise SchematicIPCRequiredError("No schematic document is open in eeschema.")
-    root_doc = type(docs[0])()
-    root_doc.CopyFrom(docs[0])
-    for human_path, _name, sheet_path in list_sheet_paths(client, docs[0]):
-        if human_path == "/":
-            root_doc.sheet_path.CopyFrom(sheet_path)
-            break
+    # Sheet blocks for the project's sheets live on the root sheet, whatever is active.
+    root_doc = _root_document(client, docs)
 
     items_req = GetItems()
     items_req.header.document.CopyFrom(root_doc)
