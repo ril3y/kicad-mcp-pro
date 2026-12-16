@@ -4249,6 +4249,67 @@ def register(mcp: FastMCP) -> None:
         return _attach_snap_warning("\n".join(lines), payload.snap_to_grid)
 
     @mcp.tool()
+    def sch_set_field_position(
+        reference: str,
+        field: str,
+        x_mm: float | None = None,
+        y_mm: float | None = None,
+        angle: int | None = None,
+        justify: str | None = None,
+        hidden: bool | None = None,
+        relative: bool = False,
+        unit: int | None = None,
+    ) -> str:
+        """Move, rotate, justify or hide one text field of a placed symbol, over IPC.
+
+        Only the field's text moves: the symbol, its pins and its wires stay where they
+        are. Works on the active sheet (see sch_set_active_sheet). Nothing is saved until
+        sch_save().
+
+        Args:
+            reference: Reference designator of the placed symbol, e.g. "R71".
+            field: "Reference", "Value", "Footprint", "Datasheet", "Description" or a
+                user property name; case is ignored.
+            x_mm: Where the text is drawn, in sheet coordinates (mm). Give with y_mm.
+            y_mm: See x_mm.
+            angle: 0 or 90, in the symbol's own frame: on a symbol turned 90 degrees,
+                0 draws vertically.
+            justify: "left", "right" or "center", optionally followed by "top",
+                "bottom" or "center", e.g. "left bottom".
+            hidden: True hides the field, False shows it.
+            relative: x_mm/y_mm are offsets from the symbol's origin instead.
+            unit: For a multi-unit part whose units share the reference, which unit's
+                field to change (each unit has its own fields).
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            route_schematic_set_field_position,
+        )
+
+        try:
+            done = route_schematic_set_field_position(
+                reference,
+                field,
+                x_mm=x_mm,
+                y_mm=y_mm,
+                angle=angle,
+                justify=justify,
+                hidden=hidden,
+                relative=relative,
+                unit=unit,
+            )
+        except (SchematicIPCRequiredError, ValueError) as exc:
+            return f"Field not changed: {exc}"
+        state = "shown" if done["visible"] else "hidden"
+        return (
+            f"{done['reference']}.{done['field']} on sheet {done['sheet']} is now at "
+            f"({done['x_mm']:.2f}, {done['y_mm']:.2f}) mm, angle {done['angle']:g} "
+            f"(symbol frame), {state}. "
+            f"{SCH_IPC_PERSISTENCE_HINT}"
+        )
+
+    @mcp.tool()
     def sch_delete_wire(wire_id: str) -> str:
         """Remove a specific wire segment using its UUID or unique UUID prefix."""
         payload = DeleteWireInput(wire_id=wire_id)

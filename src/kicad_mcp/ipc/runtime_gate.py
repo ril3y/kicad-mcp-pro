@@ -1443,6 +1443,217 @@ def route_schematic_delete_by_reference(
     return (matched, 0)
 
 
+_MANDATORY_FIELD_ATTRS = {
+    "reference": "reference_field",
+    "value": "value_field",
+    "footprint": "footprint_field",
+    "datasheet": "datasheet_field",
+    "description": "description_field",
+}
+
+
+def _parse_field_justify(justify: str) -> tuple[int | None, int | None]:
+    """Parse "left", "right bottom", "center top" or "top" into (horizontal, vertical) enums.
+
+    The horizontal word (left/right/center) comes first; an optional vertical word
+    (top/bottom/center) follows. A lone "top" or "bottom" sets only the vertical.
+    Axes not named are left as they are (None).
+    """
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
+        HorizontalAlignment,
+        VerticalAlignment,
+    )
+
+    horizontal = {
+        "left": HorizontalAlignment.HA_LEFT,
+        "center": HorizontalAlignment.HA_CENTER,
+        "right": HorizontalAlignment.HA_RIGHT,
+    }
+    vertical = {
+        "top": VerticalAlignment.VA_TOP,
+        "center": VerticalAlignment.VA_CENTER,
+        "bottom": VerticalAlignment.VA_BOTTOM,
+    }
+    words = justify.casefold().split()
+    if len(words) == 1 and words[0] in ("top", "bottom"):
+        return None, vertical[words[0]]
+    if (
+        len(words) in (1, 2)
+        and words[0] in horizontal
+        and (len(words) == 1 or words[1] in vertical)
+    ):
+        return horizontal[words[0]], vertical[words[1]] if len(words) == 2 else None
+    raise ValueError(
+        "justify is left/right/center, optionally followed by top/bottom/center "
+        f"(e.g. 'left', 'right top'); got {justify!r}"
+    )
+
+
+def route_schematic_set_field_position(
+    reference: str,
+    field: str,
+    *,
+    x_mm: float | None = None,
+    y_mm: float | None = None,
+    angle: int | None = None,
+    justify: str | None = None,
+    hidden: bool | None = None,
+    relative: bool = False,
+    unit: int | None = None,
+    kicad_factory: _KiCadFactory | None = None,
+) -> dict[str, Any]:
+    """Move, rotate, justify or hide one field of a placed symbol on the active sheet.
+
+    ``x_mm``/``y_mm`` are where the field text is drawn, in sheet coordinates, or offsets
+    from the symbol origin when ``relative``. KiCad converts them into the symbol's frame,
+    so they mean the same thing whatever the symbol's rotation. Only the named field
+    changes; the symbol, its pins and its wires stay put. Fields-autoplaced is cleared so
+    KiCad does not move the text back. ``angle`` is in the symbol's own frame: 0 draws
+    vertically on a symbol turned 90 degrees. Units of a multi-unit part share a
+    reference and each carry their own fields, so ``unit`` picks one when the reference
+    names several on the sheet. Returns the field's resulting state.
+    """
+    if (x_mm is None) != (y_mm is None):
+        raise ValueError("Give both x_mm and y_mm, or neither.")
+    if x_mm is None and angle is None and justify is None and hidden is None:
+        raise ValueError("Nothing to change: give x_mm/y_mm, angle, justify or hidden.")
+    if angle is not None and angle not in (0, 90):
+        raise ValueError(
+            f"angle must be 0 or 90 (KiCad field text is horizontal or vertical); got {angle}"
+        )
+    h_align, v_align = _parse_field_justify(justify) if justify is not None else (None, None)
+
+    ok, reason = check_ipc_gate(kicad_factory=kicad_factory)
+    if not ok:
+        raise SchematicIPCRequiredError(reason)
+    if kicad_factory is None:
+        from ._master_client import MasterKiCadClient
+
+        kicad_factory = MasterKiCadClient
+
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetItems,
+        GetItemsResponse,
+        GetOpenDocuments,
+        GetOpenDocumentsResponse,
+        ItemStatusCode,
+        UpdateItems,
+        UpdateItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_SYMBOL
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
+        SchematicSymbolInstance,
+    )
+
+    from ._master_client import ApiError, MasterAny
+
+    client = kicad_factory()
+    docs_req = GetOpenDocuments()
+    docs_req.type = DocumentType.DOCTYPE_SCHEMATIC
+    docs = list(client.send(docs_req, GetOpenDocumentsResponse).documents)
+    if not docs:
+        raise SchematicIPCRequiredError("No schematic document is open in eeschema.")
+    doc = _target_document(client, docs)
+
+    get = GetItems()
+    get.header.document.CopyFrom(doc)
+    get.types.append(KOT_SCH_SYMBOL)
+    matches: list[Any] = []
+    for any_item in client.send(get, GetItemsResponse).items:
+        inst = SchematicSymbolInstance()
+        if any_item.Unpack(inst) and inst.reference_field.text.text == reference:
+            matches.append(inst)
+    sheet = get_active_sheet() or "/"
+    if unit is not None:
+        # A single-unit symbol reports no unit (0); treat that as unit 1.
+        matches = [m for m in matches if (m.unit.unit or 1) == unit]
+    if not matches:
+        where = f"unit {unit} of {reference!r}" if unit is not None else f"Symbol {reference!r}"
+        raise ValueError(
+            f"{where} is not on sheet {sheet}. Call sch_set_active_sheet() with the sheet it is on."
+        )
+    if len(matches) > 1:
+        units = ", ".join(str(m.unit.unit or 1) for m in matches)
+        raise ValueError(
+            f"{reference} names {len(matches)} symbols on sheet {sheet} (units {units}); "
+            "give unit to pick one."
+        )
+    symbol = matches[0]
+
+    wanted = field.strip().casefold()
+    target: Any = None
+    if wanted in _MANDATORY_FIELD_ATTRS:
+        target = getattr(symbol, _MANDATORY_FIELD_ATTRS[wanted])
+    else:
+        target = next((f for f in symbol.user_fields if f.name.casefold() == wanted), None)
+    if target is None:
+        names = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+        names += [f.name for f in symbol.user_fields]
+        raise ValueError(f"{reference} has no field {field!r}. Its fields: {', '.join(names)}.")
+
+    if x_mm is not None and y_mm is not None:
+        if relative:
+            x_nm = symbol.position.x_nm + int(round(x_mm * 1_000_000))
+            y_nm = symbol.position.y_nm + int(round(y_mm * 1_000_000))
+        else:
+            x_nm = int(round(x_mm * 1_000_000))
+            y_nm = int(round(y_mm * 1_000_000))
+        target.text.position.x_nm = x_nm
+        target.text.position.y_nm = y_nm
+    if angle is not None:
+        target.text.attributes.angle.value_degrees = float(angle)
+    if h_align is not None:
+        target.text.attributes.horizontal_alignment = h_align
+    if v_align is not None:
+        target.text.attributes.vertical_alignment = v_align
+    if hidden is not None:
+        target.visible = not hidden
+    symbol.fields_autoplaced = False
+    # Without a definition KiCad keeps the placed symbol's own library symbol and pins;
+    # sending back the packed one would rebuild it from a copy that omits pins.
+    symbol.ClearField("definition")
+
+    update = UpdateItems()
+    update.header.document.CopyFrom(doc)
+    packed = MasterAny()
+    packed.Pack(symbol)
+    update.items.append(packed)
+    response = client.send(update, UpdateItemsResponse)
+    results = list(response.updated_items)
+    if response.status != ItemRequestStatus.IRS_OK or len(results) != 1:
+        raise ApiError(
+            f"KiCad did not apply the field change on {reference}: request status "
+            f"{ItemRequestStatus.Name(response.status)}, {len(results)} item result(s)."
+        )
+    if results[0].status.code != ItemStatusCode.ISC_OK:
+        raise ApiError(
+            f"KiCad rejected the field change on {reference}: {results[0].status.error_message}",
+            status_code=int(results[0].status.code),
+            raw_message=results[0].status.error_message,
+        )
+
+    logger.info(
+        "schematic_ipc_set_field_position_succeeded",
+        reference=reference,
+        field=field,
+        sheet=sheet,
+    )
+    return {
+        "reference": reference,
+        "field": target.name or field,
+        "sheet": sheet,
+        "x_mm": target.text.position.x_nm / 1_000_000,
+        "y_mm": target.text.position.y_nm / 1_000_000,
+        "angle": target.text.attributes.angle.value_degrees,
+        "visible": target.visible,
+        "unit": symbol.unit.unit or 1,
+    }
+
+
 def route_schematic_delete_items(
     wires: list[list[float]] | None = None,
     labels: list[dict[str, Any]] | None = None,

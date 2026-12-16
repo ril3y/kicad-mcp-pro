@@ -99,6 +99,7 @@ from kicad_mcp.ipc.runtime_gate import (
     route_schematic_delete_by_reference,
     route_schematic_place_symbol,
     route_schematic_save,
+    route_schematic_set_field_position,
 )
 
 if TYPE_CHECKING:
@@ -1311,3 +1312,199 @@ def test_build_junction_proto_sets_position_in_nm() -> None:
     assert isinstance(proto, Junction)
     assert proto.position.x_nm == 2_540_000
     assert proto.position.y_nm == -5_080_000
+
+
+# ---------------------------------------------------------------------------
+# route_schematic_set_field_position
+# ---------------------------------------------------------------------------
+
+
+def _update_ok(results: int = 1, request_ok: bool = True) -> UpdateItemsResponse:
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    response = UpdateItemsResponse()
+    response.status = (
+        ItemRequestStatus.IRS_OK if request_ok else ItemRequestStatus.IRS_DOCUMENT_NOT_FOUND
+    )
+    for _ in range(results):
+        response.updated_items.add().status.code = ItemStatusCode.ISC_OK
+    return response
+
+
+def _field_client(
+    *instances: SchematicSymbolInstance, update: UpdateItemsResponse | None = None
+) -> FakeClient:
+    return FakeClient(
+        responses_by_cmd={
+            GetVersion: [_version_response("10.99.0-1059-g0895df3e3c")],
+            GetOpenDocuments: [
+                _docs_response(["a.kicad_sch"]),
+                _docs_response(["a.kicad_sch"]),
+            ],
+            GetItems: [_items_response_with(list(instances))],
+            UpdateItems: [update if update is not None else _update_ok()],
+        }
+    )
+
+
+def _placed(reference: str, kiid: str, x_mm: float, y_mm: float) -> SchematicSymbolInstance:
+    inst = _symbol_instance(reference, kiid)
+    inst.position.x_nm = int(x_mm * 1_000_000)
+    inst.position.y_nm = int(y_mm * 1_000_000)
+    inst.fields_autoplaced = True
+    inst.value_field.name = "Value"
+    inst.value_field.text.text = "10k"
+    inst.value_field.visible = True
+    inst.value_field.text.position.x_nm = int((x_mm + 2.54) * 1_000_000)
+    inst.value_field.text.position.y_nm = int(y_mm * 1_000_000)
+    user = inst.user_fields.add()
+    user.name = "LCSC"
+    user.text.text = "C25804"
+    inst.definition.id.entry_name = "R"
+    return inst
+
+
+def _sent_update(client: FakeClient) -> SchematicSymbolInstance:
+    update = next(c for c, _ in client.sent if isinstance(c, UpdateItems))
+    assert len(update.items) == 1
+    sent = SchematicSymbolInstance()
+    assert update.items[0].Unpack(sent)
+    return sent
+
+
+def test_route_set_field_position_absolute_moves_only_that_field() -> None:
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0), _placed("R2", "k2", 0, 0))
+
+    result = route_schematic_set_field_position(
+        "R71", "Value", x_mm=105.0, y_mm=47.5, kicad_factory=lambda: client
+    )
+
+    sent = _sent_update(client)
+    assert sent.id.value == "kiid-r71"
+    assert sent.value_field.text.position.x_nm == 105_000_000
+    assert sent.value_field.text.position.y_nm == 47_500_000
+    assert sent.value_field.text.text == "10k"
+    assert sent.reference_field.text.text == "R71"
+    assert not sent.fields_autoplaced
+    assert not sent.HasField("definition")
+    assert [f.name for f in sent.user_fields] == ["LCSC"]
+    assert result["x_mm"] == pytest.approx(105.0)
+    assert result["y_mm"] == pytest.approx(47.5)
+
+
+def test_route_set_field_position_relative_offsets_from_symbol_origin() -> None:
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0))
+
+    route_schematic_set_field_position(
+        "R71", "reference", x_mm=0.0, y_mm=-3.81, relative=True, kicad_factory=lambda: client
+    )
+
+    sent = _sent_update(client)
+    assert sent.reference_field.text.position.x_nm == 100_000_000
+    assert sent.reference_field.text.position.y_nm == 46_190_000
+
+
+def test_route_set_field_position_angle_justify_hidden_on_user_field() -> None:
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
+        HorizontalAlignment,
+        VerticalAlignment,
+    )
+
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0))
+
+    route_schematic_set_field_position(
+        "R71", "lcsc", angle=90, justify="left bottom", hidden=True, kicad_factory=lambda: client
+    )
+
+    sent = _sent_update(client)
+    field = next(f for f in sent.user_fields if f.name == "LCSC")
+    assert field.text.attributes.angle.value_degrees == 90
+    assert field.text.attributes.horizontal_alignment == HorizontalAlignment.HA_LEFT
+    assert field.text.attributes.vertical_alignment == VerticalAlignment.VA_BOTTOM
+    assert field.visible is False
+
+
+def test_route_set_field_position_unknown_reference_raises_value_error() -> None:
+    client = _field_client(_placed("R2", "k2", 0, 0))
+    with pytest.raises(ValueError, match="R71"):
+        route_schematic_set_field_position(
+            "R71", "Value", x_mm=1, y_mm=1, kicad_factory=lambda: client
+        )
+    assert not any(isinstance(c, UpdateItems) for c, _ in client.sent)
+
+
+def test_route_set_field_position_unknown_field_lists_fields() -> None:
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0))
+    with pytest.raises(ValueError, match="LCSC"):
+        route_schematic_set_field_position(
+            "R71", "MPN", x_mm=1, y_mm=1, kicad_factory=lambda: client
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"x_mm": 1.0}, {"angle": 45}, {"justify": "middle"}, {"justify": "left right"}],
+)
+def test_route_set_field_position_rejects_bad_arguments(kwargs: dict[str, Any]) -> None:
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0))
+    with pytest.raises(ValueError):
+        route_schematic_set_field_position("R71", "Value", kicad_factory=lambda: client, **kwargs)
+    assert not any(isinstance(c, UpdateItems) for c, _ in client.sent)
+
+
+def test_route_set_field_position_raises_when_gate_closed() -> None:
+    factory = _build_factory(has_fix=False, has_open_doc=True)
+    with pytest.raises(SchematicIPCRequiredError):
+        route_schematic_set_field_position("R71", "Value", x_mm=1, y_mm=1, kicad_factory=factory)
+
+
+def _unit(inst: SchematicSymbolInstance, unit: int, kiid: str) -> SchematicSymbolInstance:
+    copy = SchematicSymbolInstance()
+    copy.CopyFrom(inst)
+    copy.id.value = kiid
+    copy.unit.unit = unit
+    return copy
+
+
+def test_route_set_field_position_refuses_reference_shared_by_units() -> None:
+    base = _placed("U1", "u1a", 10.0, 10.0)
+    client = _field_client(_unit(base, 1, "u1a"), _unit(base, 2, "u1b"))
+    with pytest.raises(ValueError, match="units 1, 2"):
+        route_schematic_set_field_position("U1", "Value", hidden=True, kicad_factory=lambda: client)
+    assert not any(isinstance(c, UpdateItems) for c, _ in client.sent)
+
+
+def test_route_set_field_position_unit_picks_one_of_shared_reference() -> None:
+    base = _placed("U1", "u1a", 10.0, 10.0)
+    client = _field_client(_unit(base, 1, "u1a"), _unit(base, 2, "u1b"))
+    result = route_schematic_set_field_position(
+        "U1", "Value", hidden=True, unit=2, kicad_factory=lambda: client
+    )
+    assert _sent_update(client).id.value == "u1b"
+    assert result["unit"] == 2
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        pytest.param(lambda: _update_ok(results=0), id="no-item-result"),
+        pytest.param(lambda: _update_ok(request_ok=False), id="request-not-ok"),
+    ],
+)
+def test_route_set_field_position_fails_unless_kicad_confirms(update: Any) -> None:
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0), update=update())
+    with pytest.raises(ApiError, match="did not apply"):
+        route_schematic_set_field_position(
+            "R71", "Value", hidden=True, kicad_factory=lambda: client
+        )
+
+
+def test_route_set_field_position_reports_item_rejection() -> None:
+    rejected = _update_ok()
+    rejected.updated_items[0].status.code = ItemStatusCode.ISC_INVALID_DATA
+    rejected.updated_items[0].status.error_message = "bad field"
+    client = _field_client(_placed("R71", "kiid-r71", 100.0, 50.0), update=rejected)
+    with pytest.raises(ApiError, match="bad field"):
+        route_schematic_set_field_position(
+            "R71", "Value", hidden=True, kicad_factory=lambda: client
+        )

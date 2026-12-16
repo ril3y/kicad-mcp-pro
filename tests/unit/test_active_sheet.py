@@ -134,3 +134,45 @@ def test_delete_items_matches_wires_and_labels_by_position(
     assert (done["wires"], done["labels"]) == (1, 1)
     assert sorted(deleted) == ["label-1", "wire-1"]
     assert done["missing"] == ["wire (1.27, 1.27) - (2.54, 1.27)", "label 'LED_EN' at (0, 0)"]
+
+
+@pytest.mark.anyio
+async def test_set_field_position_tool_reports_result_and_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def fake_route(*args: object, **kwargs: object) -> dict[str, object]:
+        calls.append((args, kwargs))
+        if args[0] == "R99":
+            raise ValueError("Symbol 'R99' is not on sheet /.")
+        return {
+            "reference": "R71",
+            "field": "Value",
+            "sheet": "MCU-CAN",
+            "x_mm": 100.0,
+            "y_mm": 53.81,
+            "angle": 0.0,
+            "visible": True,
+        }
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_set_field_position", fake_route)
+    server = build_server("full")
+
+    moved = await call_tool_text(
+        server,
+        "sch_set_field_position",
+        {"reference": "R71", "field": "Value", "x_mm": 0, "y_mm": 3.81, "relative": True},
+    )
+    assert "R71.Value on sheet MCU-CAN is now at (100.00, 53.81) mm" in moved
+    assert "sch_save()" in moved
+    assert calls[0][0] == ("R71", "Value")
+    assert calls[0][1]["relative"] is True
+
+    refused = await call_tool_text(
+        server, "sch_set_field_position", {"reference": "R99", "field": "Value", "hidden": True}
+    )
+    assert refused.startswith("Field not changed: Symbol 'R99'")
