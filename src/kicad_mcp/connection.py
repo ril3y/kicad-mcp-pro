@@ -73,7 +73,22 @@ def _headless_board_server_gone() -> bool:
 
 
 def get_board() -> Board:
-    """Return the active board from KiCad."""
+    """Return the active board from KiCad, refusing one from another project."""
+    board = _open_board()
+    from .ipc.project_match import other_project_open
+
+    try:
+        project_path = board.document.project.path
+    except AttributeError:
+        project_path = None
+    refusal = other_project_open(project_path, editor="PCB editor")
+    if refusal:
+        raise KiCadConnectionError(refusal)
+    return board
+
+
+def _open_board() -> Board:
+    """Return the board KiCad has open, reconnecting once to a restarted headless server."""
     try:
         return cast(Board, _get_session().board())
     except (KiCadConnectionError, KiCadBoardNotOpenError, KiCadMcpError) as first:

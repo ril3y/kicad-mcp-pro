@@ -361,9 +361,113 @@ def route_schematic_set_field_position(
     }
 
 
+def route_schematic_update_property(
+    reference: str,
+    field: str,
+    value: str,
+    *,
+    kicad_factory: _KiCadFactory | None = None,
+) -> int:
+    """Set one field of a placed symbol on the active sheet, over IPC.
+
+    Every unit of the reference on the sheet gets the value, as the file path does.
+    The five built-in fields (Reference, Value, Footprint, Datasheet, Description)
+    match case-insensitively, as do user fields; a missing user field is added,
+    hidden, at the symbol's origin. Returns how many symbol units KiCad updated;
+    0 means the reference is not on the active sheet and nothing was sent.
+    """
+    ok, reason = sch_gate.check_ipc_gate(kicad_factory=kicad_factory)
+    if not ok:
+        raise SchematicIPCRequiredError(reason)
+    if kicad_factory is None:
+        from ._master_client import MasterKiCadClient
+
+        kicad_factory = MasterKiCadClient
+
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetItems,
+        GetItemsResponse,
+        GetOpenDocuments,
+        GetOpenDocumentsResponse,
+        ItemStatusCode,
+        UpdateItems,
+        UpdateItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_SYMBOL
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
+        SchematicSymbolInstance,
+    )
+
+    from ._master_client import ApiError, MasterAny
+
+    client = kicad_factory()
+    docs_req = GetOpenDocuments()
+    docs_req.type = DocumentType.DOCTYPE_SCHEMATIC
+    docs = list(client.send(docs_req, GetOpenDocumentsResponse).documents)
+    if not docs:
+        raise SchematicIPCRequiredError("No schematic document is open in eeschema.")
+    doc = _target_document(client, docs)
+
+    get = GetItems()
+    get.header.document.CopyFrom(doc)
+    get.types.append(KOT_SCH_SYMBOL)
+    matches: list[Any] = []
+    for any_item in client.send(get, GetItemsResponse).items:
+        inst = SchematicSymbolInstance()
+        if any_item.Unpack(inst) and inst.reference_field.text.text == reference:
+            matches.append(inst)
+    if not matches:
+        return 0
+
+    wanted = field.strip().casefold()
+    update = UpdateItems()
+    update.header.document.CopyFrom(doc)
+    for symbol in matches:
+        if wanted in _MANDATORY_FIELD_ATTRS:
+            target = getattr(symbol, _MANDATORY_FIELD_ATTRS[wanted])
+        else:
+            target = next((f for f in symbol.user_fields if f.name.casefold() == wanted), None)
+            if target is None:
+                target = symbol.user_fields.add()
+                target.name = field.strip()
+                target.visible = False
+                target.text.position.CopyFrom(symbol.position)
+        target.text.text = value
+        # Without a definition KiCad keeps the placed symbol's own library symbol and pins;
+        # sending back the packed one would rebuild it from a copy that omits pins.
+        symbol.ClearField("definition")
+        packed = MasterAny()
+        packed.Pack(symbol)
+        update.items.append(packed)
+
+    response = client.send(update, UpdateItemsResponse)
+    results = list(response.updated_items)
+    if response.status != ItemRequestStatus.IRS_OK or len(results) != len(matches):
+        raise ApiError(
+            f"KiCad did not apply {field} on {reference}: request status "
+            f"{ItemRequestStatus.Name(response.status)}, {len(results)} of "
+            f"{len(matches)} item result(s)."
+        )
+    rejected = [r.status.error_message for r in results if r.status.code != ItemStatusCode.ISC_OK]
+    if rejected:
+        raise ApiError(f"KiCad rejected {field} on {reference}: {'; '.join(rejected)}")
+    logger.info(
+        "schematic_ipc_update_property_succeeded",
+        reference=reference,
+        field=field,
+        units=len(matches),
+    )
+    return len(matches)
+
+
 def route_schematic_delete_items(
     wires: list[list[float]] | None = None,
     labels: list[dict[str, Any]] | None = None,
+    global_labels: list[dict[str, Any]] | None = None,
     *,
     kicad_factory: _KiCadFactory | None = None,
 ) -> dict[str, Any]:
@@ -371,7 +475,10 @@ def route_schematic_delete_items(
 
     ``wires`` are ``[x1, y1, x2, y2]`` in mm, either direction; only wires match,
     never buses or graphic lines. ``labels`` are ``{"name", "x", "y"}``; local and
-    hierarchical labels both match. An item named twice is deleted once.
+    hierarchical labels both match. ``global_labels`` are ``{"name", "x", "y"}`` too
+    and match only global labels, which ``labels`` never touches. Every matching label
+    at the point is deleted, including copies stacked on top of each other; labels
+    on other sheets are never touched. An item named twice is deleted once.
 
     Returns the counts KiCad confirmed as deleted, the entries that matched nothing
     (``missing``) and the entries KiCad did not confirm (``failed``, with the reason).
@@ -398,6 +505,7 @@ def route_schematic_delete_items(
         ItemRequestStatus,
     )
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
+        KOT_SCH_GLOBAL_LABEL,
         KOT_SCH_HIER_LABEL,
         KOT_SCH_LABEL,
         KOT_SCH_LINE,
@@ -450,25 +558,35 @@ def route_schematic_delete_items(
             for line in hits:
                 queued.setdefault(line.id.value, ("wire", description))
 
-    if labels:
-        existing_labels = fetch(KOT_SCH_LABEL, sch_types.LocalLabel) + fetch(
-            KOT_SCH_HIER_LABEL, sch_types.HierarchicalLabel
-        )
-        for wanted in labels:
+    def queue_labels(wanted_labels: list[dict[str, Any]], existing: list[Any], kind: str) -> None:
+        noun = "global label" if kind == "global_label" else "label"
+        for wanted in wanted_labels:
             at = (nm(wanted["x"]), nm(wanted["y"]))
             hits = [
                 label
-                for label in existing_labels
+                for label in existing
                 if label.text.text == wanted["name"]
                 and (label.position.x_nm, label.position.y_nm) == at
             ]
-            description = f"label {wanted['name']!r} at ({wanted['x']}, {wanted['y']})"
+            description = f"{noun} {wanted['name']!r} at ({wanted['x']}, {wanted['y']})"
             if not hits:
                 missing.append(description)
             for label in hits:
-                queued.setdefault(label.id.value, ("label", description))
+                queued.setdefault(label.id.value, (kind, description))
 
-    counts = {"wire": 0, "label": 0}
+    if labels:
+        queue_labels(
+            labels,
+            fetch(KOT_SCH_LABEL, sch_types.LocalLabel)
+            + fetch(KOT_SCH_HIER_LABEL, sch_types.HierarchicalLabel),
+            "label",
+        )
+    if global_labels:
+        queue_labels(
+            global_labels, fetch(KOT_SCH_GLOBAL_LABEL, sch_types.GlobalLabel), "global_label"
+        )
+
+    counts = {"wire": 0, "label": 0, "global_label": 0}
     failed: list[str] = []
     if queued:
         delete = DeleteItems()
@@ -492,6 +610,7 @@ def route_schematic_delete_items(
     return {
         "wires": counts["wire"],
         "labels": counts["label"],
+        "global_labels": counts["global_label"],
         "missing": missing,
         "failed": failed,
     }

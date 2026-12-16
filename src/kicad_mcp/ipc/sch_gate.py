@@ -444,7 +444,14 @@ def _resolve_sheet(client: Any, doc: Any, sheet: str) -> Any:  # noqa: ANN401
     ``sheet`` is "" for the root. With a "/" in it ("/Power/", "A/Power") it is a path,
     matched exactly, never by its last part. Without one it is a sheet name, and a name
     shared by several sheets is refused as ambiguous.
+
+    A document from another project than the configured one is refused too.
     """
+    from .project_match import other_project_open
+
+    refusal = other_project_open(doc.project.path, editor="schematic editor")
+    if refusal:
+        raise SchematicIPCRequiredError(refusal)
     try:
         paths = list_sheet_paths(client, doc)
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a refusal

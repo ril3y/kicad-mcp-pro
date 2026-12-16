@@ -66,6 +66,12 @@ def route_board_import_netlist(
             "No board is open in KiCad's PCB editor. Open the board and try again."
         )
 
+    from .project_match import other_project_open
+
+    refusal = other_project_open(docs[0].project.path, editor="PCB editor")
+    if refusal:
+        raise SchematicIPCRequiredError(refusal)
+
     request = ImportNetlist()
     request.board.CopyFrom(docs[0])
     request.netlist_path = str(netlist_path)

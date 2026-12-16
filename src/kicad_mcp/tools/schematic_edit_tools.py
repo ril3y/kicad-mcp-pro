@@ -12,6 +12,7 @@ from ..models.schematic import (
     DeleteSymbolInput,
     DeleteWireInput,
     MoveSymbolInput,
+    UpdatePropertiesInput,
 )
 from ..utils.sexpr import (
     _extract_block,
@@ -180,7 +181,29 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     def sch_update_properties(reference: str, field: str, value: str) -> str:
-        """Update a property on a placed symbol."""
+        """Update a property on a placed symbol.
+
+        With eeschema open the change is made live over IPC on the active sheet (every
+        unit of the reference) and is kept by sch_save(). Without it, or when the
+        reference is not on the active sheet, the schematic file is edited instead.
+        """
+        payload = UpdatePropertiesInput(reference=reference, field=field, value=value)
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            get_active_sheet,
+            route_schematic_update_property,
+        )
+
+        try:
+            units = route_schematic_update_property(payload.reference, payload.field, payload.value)
+        except SchematicIPCRequiredError:
+            units = 0
+        if units:
+            return (
+                f"Updated {payload.reference}.{payload.field} on {units} unit(s) on sheet "
+                f"{get_active_sheet() or '/'} via IPC. {SCH_IPC_PERSISTENCE_HINT}"
+            )
         try:
             with _hardening_tool_context("sch_update_properties"):
                 result = update_symbol_property(reference, field, value)
@@ -417,15 +440,18 @@ def register(mcp: FastMCP) -> None:
     def sch_delete_items(
         wires: list[list[float]] | None = None,
         labels: list[dict[str, Any]] | None = None,
+        global_labels: list[dict[str, Any]] | None = None,
     ) -> str:
         """Delete wires and labels on the active sheet, over IPC.
 
-        Each item is named by where it is, as it was given to sch_draw. Nothing is
-        saved until sch_save().
+        Each item is named by where it is, as it was given to sch_draw. Every matching
+        label at a point is deleted, including copies stacked on each other. Only the
+        active sheet is touched. Nothing is saved until sch_save().
 
         Args:
             wires: ``[x1, y1, x2, y2]`` each, in mm; either direction matches.
             labels: ``{"name", "x", "y"}`` each; local and hierarchical labels match.
+            global_labels: ``{"name", "x", "y"}`` each; only global labels match.
         """
         from kicad_mcp.ipc.runtime_gate import (
             SCH_IPC_PERSISTENCE_HINT,
@@ -435,11 +461,12 @@ def register(mcp: FastMCP) -> None:
         )
 
         try:
-            done = route_schematic_delete_items(wires, labels)
+            done = route_schematic_delete_items(wires, labels, global_labels)
         except SchematicIPCRequiredError as exc:
             return f"Nothing deleted: {exc}"
         lines = [
-            f"Deleted {done['wires']} wire(s) and {done['labels']} label(s) on sheet "
+            f"Deleted {done['wires']} wire(s), {done['labels']} label(s) and "
+            f"{done['global_labels']} global label(s) on sheet "
             f"{get_active_sheet() or '/'}. {SCH_IPC_PERSISTENCE_HINT}"
         ]
         if done["missing"]:

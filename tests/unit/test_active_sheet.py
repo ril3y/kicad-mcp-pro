@@ -459,3 +459,240 @@ async def test_tool_confirms_root_only_when_kicad_reports_it(
     server = build_server("full")
     root = await call_tool_text(server, "sch_set_active_sheet", {"sheet": "/"})
     assert root == "Active sheet: / (root). Schematic edits go to the root sheet."
+
+
+def test_delete_items_removes_stacked_global_labels_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """golfcart's case: 42 VIN and 21 VOUT global labels stacked on the root sheet.
+
+    Global labels go only through ``global_labels``; ``labels`` never touches them,
+    and a local label or a global label elsewhere with the same name survives.
+    """
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetItemsResponse,
+        GetOpenDocumentsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
+        KOT_SCH_GLOBAL_LABEL,
+        KOT_SCH_LABEL,
+    )
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp.ipc._master_client import MasterAny
+
+    def make(cls: type, kiid: str, text: str, x_nm: int, y_nm: int) -> object:
+        label = cls()
+        label.id.value = kiid
+        label.text.text = text
+        label.position.x_nm, label.position.y_nm = x_nm, y_nm
+        return label
+
+    vin_at, vout_at = (40_640_000, 40_640_000), (45_720_000, 40_640_000)
+    globals_ = [make(sch_types.GlobalLabel, f"vin-{i}", "VIN", *vin_at) for i in range(42)]
+    globals_ += [make(sch_types.GlobalLabel, f"vout-{i}", "VOUT", *vout_at) for i in range(21)]
+    globals_.append(make(sch_types.GlobalLabel, "vin-real", "VIN", 10_160_000, 10_160_000))
+    locals_ = [make(sch_types.LocalLabel, "vin-local", "VIN", *vin_at)]
+    deleted: list[str] = []
+
+    class Client(_HierarchyClient):
+        def send(self, command: object, response_cls: type) -> object:
+            name = type(command).__name__
+            if name == "GetSchematicHierarchy":
+                return super().send(command, response_cls)
+            if name == "GetOpenDocuments":
+                reply = GetOpenDocumentsResponse()
+                reply.documents.add().CopyFrom(_document())
+                return reply
+            if name == "GetItems":
+                reply = GetItemsResponse()
+                kinds = list(command.types)  # type: ignore[attr-defined]
+                for kind, items in ((KOT_SCH_GLOBAL_LABEL, globals_), (KOT_SCH_LABEL, locals_)):
+                    if kind in kinds:
+                        for item in items:
+                            packed = MasterAny()
+                            packed.Pack(item)
+                            reply.items.append(packed)
+                return reply
+            deleted.extend(item.value for item in command.item_ids)  # type: ignore[attr-defined]
+            return _confirm_all(command)
+
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    # Asking for a local label at the point leaves the globals alone.
+    local_only = runtime_gate.route_schematic_delete_items(
+        labels=[{"name": "VIN", "x": 40.64, "y": 40.64}],
+        kicad_factory=Client,  # type: ignore[arg-type]
+    )
+    assert (local_only["labels"], local_only["global_labels"]) == (1, 0)
+    assert deleted == ["vin-local"]
+
+    deleted.clear()
+    done = runtime_gate.route_schematic_delete_items(
+        global_labels=[
+            {"name": "VIN", "x": 40.64, "y": 40.64},
+            {"name": "VOUT", "x": 45.72, "y": 40.64},
+            {"name": "VOUT", "x": 0, "y": 0},
+        ],
+        kicad_factory=Client,  # type: ignore[arg-type]
+    )
+    assert done["global_labels"] == 63
+    assert done["labels"] == 0
+    assert len(deleted) == 63 and "vin-real" not in deleted
+    assert done["missing"] == ["global label 'VOUT' at (0, 0)"]
+
+
+class _SymbolsClient(_HierarchyClient):
+    """Serves placed symbols to GetItems and records what UpdateItems receives."""
+
+    def __init__(self, symbols: list[object]) -> None:
+        self.symbols = symbols
+        self.updated: list[object] = []
+
+    def send(self, command: object, response_cls: type) -> object:
+        from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+            GetItemsResponse,
+            GetOpenDocumentsResponse,
+            ItemStatusCode,
+            UpdateItemsResponse,
+        )
+        from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+        from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
+            SchematicSymbolInstance,
+        )
+        from kicad_mcp.ipc._master_client import MasterAny
+
+        name = type(command).__name__
+        if name == "GetSchematicHierarchy":
+            return super().send(command, response_cls)
+        if name == "GetOpenDocuments":
+            reply = GetOpenDocumentsResponse()
+            reply.documents.add().CopyFrom(_document())
+            return reply
+        if name == "GetItems":
+            reply = GetItemsResponse()
+            for symbol in self.symbols:
+                packed = MasterAny()
+                packed.Pack(symbol)
+                reply.items.append(packed)
+            return reply
+        assert name == "UpdateItems"
+        update = UpdateItemsResponse()
+        update.status = ItemRequestStatus.IRS_OK
+        for packed in command.items:  # type: ignore[attr-defined]
+            symbol = SchematicSymbolInstance()
+            assert packed.Unpack(symbol)
+            self.updated.append(symbol)
+            update.updated_items.add().status.code = ItemStatusCode.ISC_OK
+        return update
+
+
+def _symbol(kiid: str, reference: str, unit: int = 0) -> object:
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
+        SchematicSymbolInstance,
+    )
+
+    symbol = SchematicSymbolInstance()
+    symbol.id.value = kiid
+    symbol.reference_field.text.text = reference
+    symbol.value_field.text.text = "10k"
+    symbol.position.x_nm, symbol.position.y_nm = 100_330_000, 99_060_000
+    symbol.unit.unit = unit
+    symbol.definition.id.entry_name = "R"
+    lcsc = symbol.user_fields.add()
+    lcsc.name = "LCSC Part"
+    lcsc.text.text = "C1"
+    return symbol
+
+
+def test_update_property_sets_builtin_and_user_fields_over_ipc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _SymbolsClient([_symbol("r1", "R1"), _symbol("r2", "R2")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    assert (
+        runtime_gate.route_schematic_update_property(
+            "R1", "lcsc part", "C2930027", kicad_factory=lambda: client
+        )
+        == 1
+    )
+    assert (
+        runtime_gate.route_schematic_update_property(
+            "R1", "Description", "FRC0603J103TS", kicad_factory=lambda: client
+        )
+        == 1
+    )
+
+    first, second = client.updated
+    assert [f.text.text for f in first.user_fields] == ["C2930027"]  # existing field, any case
+    assert second.description_field.text.text == "FRC0603J103TS"
+    assert all(s.id.value == "r1" for s in client.updated)  # R2 untouched
+    assert not any(s.HasField("definition") for s in client.updated)  # pins stay KiCad's
+
+
+def test_update_property_adds_a_missing_field_hidden_on_every_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _SymbolsClient([_symbol("u1a", "U1", unit=1), _symbol("u1b", "U1", unit=2)])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    units = runtime_gate.route_schematic_update_property(
+        "U1", "MPN", "TPS62130", kicad_factory=lambda: client
+    )
+
+    assert units == 2
+    for symbol in client.updated:
+        added = symbol.user_fields[-1]
+        assert (added.name, added.text.text, added.visible) == ("MPN", "TPS62130", False)
+        assert added.text.position == symbol.position
+
+
+def test_update_property_reports_zero_and_sends_nothing_when_not_on_sheet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _SymbolsClient([_symbol("r2", "R2")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    assert (
+        runtime_gate.route_schematic_update_property(
+            "R1", "Value", "4k7", kicad_factory=lambda: client
+        )
+        == 0
+    )
+    assert client.updated == []
+
+
+@pytest.mark.anyio
+async def test_update_properties_tool_prefers_ipc_and_falls_back_to_the_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_route(reference: str, field: str, value: str) -> int:
+        calls.append((reference, field, value))
+        return 1 if reference == "R1" else 0
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_update_property", fake_route)
+    file_edits: list[str] = []
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_edit_tools.update_symbol_property",
+        lambda reference, field, value: file_edits.append(reference) or f"file {reference}",
+    )
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_edit_tools._reload_schematic", lambda: "reloaded"
+    )
+    server = build_server("full")
+
+    live = await call_tool_text(
+        server, "sch_update_properties", {"reference": "R1", "field": "Value", "value": "4k7"}
+    )
+    assert "on 1 unit(s)" in live and "via IPC" in live and file_edits == []
+
+    on_disk = await call_tool_text(
+        server, "sch_update_properties", {"reference": "R9", "field": "Value", "value": "1k"}
+    )
+    assert on_disk == "file R9\nreloaded" and file_edits == ["R9"]
+    assert calls == [("R1", "Value", "4k7"), ("R9", "Value", "1k")]

@@ -57,6 +57,7 @@ from .sch_edit import (
     route_schematic_delete_items,
     route_schematic_save,
     route_schematic_set_field_position,
+    route_schematic_update_property,
 )
 from .sch_gate import (
     SCH_IPC_FORCE_ENV,
@@ -134,6 +135,7 @@ __all__ = (
     "route_schematic_create",
     "route_schematic_delete_by_reference",
     "route_schematic_delete_items",
+    "route_schematic_update_property",
     "route_schematic_place_symbol",
     "route_schematic_save",
     "route_schematic_set_field_position",
