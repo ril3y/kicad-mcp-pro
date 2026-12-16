@@ -4652,10 +4652,17 @@ def register(mcp: FastMCP) -> None:
                 net = net_of(entry["net"])
                 if net is None:
                     continue
+                layer_name = str(entry["layer"])
+                canonical = layer_name.replace(".", "_")
+                if not (canonical in CANONICAL_LAYER_NAMES and canonical.endswith("_Cu")):
+                    raise ValueError(
+                        f"a track on net {entry['net']} is on {layer_name}, which is not a "
+                        "copper layer"
+                    )
                 track = Track()
                 track.start = Vector2.from_xy_mm(entry["x1"], entry["y1"])
                 track.end = Vector2.from_xy_mm(entry["x2"], entry["y2"])
-                track.layer = resolve_layer(str(entry["layer"]).replace(".", "_"))
+                track.layer = resolve_layer(canonical)
                 track.width = mm_to_nm(entry["width"])
                 track.net = net
                 created.append(track)

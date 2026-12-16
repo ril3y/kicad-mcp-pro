@@ -27,15 +27,15 @@ _TABLE = {
 }
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str | bytes) -> None:
     """Write ``text`` to ``path`` so a failure leaves the old file whole.
 
     The text goes to a temporary file beside ``path`` first and replaces it in one step.
     """
     handle, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(text)
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(text.encode("utf-8") if isinstance(text, str) else text)
             stream.flush()
             os.fsync(stream.fileno())
         if path.exists():
@@ -100,27 +100,78 @@ def check_library_name(name: str) -> str:
     return name
 
 
-def register_library(project_dir: Path, kind: LibraryKind, name: str, uri: str) -> bool:
-    """List ``name`` in the project library table. Returns False if already listed."""
+def _read_text(path: Path) -> str:
+    """Read a library file strictly: damaged bytes are refused, never dropped."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path.name} is not valid UTF-8 ({exc}); fix it in KiCad first.") from exc
+
+
+def _planned_table(
+    project_dir: Path, kind: LibraryKind, name: str, uri: str
+) -> tuple[Path, str | None]:
+    """The library table and its new text with ``name`` listed (None if already listed).
+
+    The existing table is checked first, so a damaged one stops the change before any
+    file is written.
+    """
     filename, root = _TABLE[kind]
     table = project_dir / filename
     if table.exists():
-        text = table.read_text(encoding="utf-8", errors="ignore")
+        text = _read_text(table)
+        head, _children = _top_level_blocks(text, filename)
+        if head != root:
+            raise ValueError(f"{filename} is not a {root}.")
     else:
         text = f"({root}\n\t(version 7)\n)\n"
     if re.search(rf'\(name\s+"?{re.escape(name)}"?\s*\)', text):
-        return False
+        return table, None
     entry = (
         f'\t(lib (name {_sexpr_string(name)}) (type "KiCad") (uri {_sexpr_string(uri)})'
         ' (options "") (descr "Project library"))\n'
     )
-    end = text.rstrip().rfind(")")
-    updated = text[:end].rstrip() + "\n" + entry + ")\n"
+    close = text.rstrip().rfind(")")
+    updated = text[:close].rstrip() + "\n" + entry + ")\n"
     head, _children = _top_level_blocks(updated, filename)
     if head != root:
         raise ValueError(f"{filename} is not a {root}.")
+    return table, updated
+
+
+def register_library(project_dir: Path, kind: LibraryKind, name: str, uri: str) -> bool:
+    """List ``name`` in the project library table. Returns False if already listed."""
+    table, updated = _planned_table(project_dir, kind, name, uri)
+    if updated is None:
+        return False
     _write_atomic(table, updated)
     return True
+
+
+def _write_with_table(path: Path, text: str, table: Path, table_text: str | None) -> None:
+    """Write a library file and then its table entry; undo the first if the second fails.
+
+    Both texts are already checked. If the table cannot be written, the library file is
+    put back as it was (or removed if it is new), so the project is left unchanged.
+    """
+    original = path.read_bytes() if path.exists() else None
+    _write_atomic(path, text)
+    if table_text is None:
+        return
+    try:
+        _write_atomic(table, table_text)
+    except BaseException as exc:
+        try:
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_atomic(path, original)
+        except Exception as undo:  # noqa: BLE001 - report both, the table error first
+            raise OSError(
+                f"{table.name} could not be written ({exc}), and {path.name} could not be "
+                f"put back ({undo}): {path.name} has the new content but is not listed."
+            ) from exc
+        raise
 
 
 def symbol_library_file(project_dir: Path, library: str) -> Path:
@@ -140,17 +191,16 @@ def add_symbol_block(project_dir: Path, library: str, name: str, block: str) -> 
     in ``sym-lib-table`` when needed.
     """
     block = block.strip()
-    _head, parts = _top_level_blocks(f"(wrap {block})", "The symbol block")
-    if len(parts) != 1 or parts[0][2] != "symbol" or parts[0][3] != name:
+    # The block itself must be exactly one expression, with nothing before or after.
+    block_head, _ = _top_level_blocks(block, "The symbol block")
+    _wrap, parts = _top_level_blocks(f"(wrap {block})", "The symbol block")
+    if block_head != "symbol" or len(parts) != 1 or parts[0][3] != name:
         raise ValueError(
             f"The symbol block must be exactly one (symbol {_sexpr_string(name)} ...)."
         )
     lib_file = symbol_library_file(project_dir, library)
     lib_file.parent.mkdir(parents=True, exist_ok=True)
-    if lib_file.exists():
-        text = lib_file.read_text(encoding="utf-8", errors="ignore")
-    else:
-        text = _SYMBOL_LIB_HEADER
+    text = _read_text(lib_file) if lib_file.exists() else _SYMBOL_LIB_HEADER
 
     where = f"{library}.kicad_sym"
     head, children = _top_level_blocks(text, where)
@@ -167,10 +217,10 @@ def add_symbol_block(project_dir: Path, library: str, name: str, block: str) -> 
     _head, after = _top_level_blocks(updated, where)
     if sum(1 for _s, _e, h, a in after if h == "symbol" and a == name) != 1:
         raise ValueError(f"Adding {name!r} to {where} did not give one top-level symbol.")
-    _write_atomic(lib_file, updated)
-    register_library(
+    table, table_text = _planned_table(
         project_dir, "symbol", library, f"${{KIPRJMOD}}/{LIBS_DIRNAME}/{library}.kicad_sym"
     )
+    _write_with_table(lib_file, updated, table, table_text)
     return lib_file
 
 
@@ -247,10 +297,10 @@ def add_footprint(project_dir: Path, library: str, name: str, footprint_text: st
     lib_dir = footprint_library_dir(project_dir, library)
     lib_dir.mkdir(parents=True, exist_ok=True)
     fp_file = lib_dir / f"{name}.kicad_mod"
-    _write_atomic(fp_file, footprint_text.rstrip() + "\n")
-    register_library(
+    table, table_text = _planned_table(
         project_dir, "footprint", library, f"${{KIPRJMOD}}/{LIBS_DIRNAME}/{library}.pretty"
     )
+    _write_with_table(fp_file, footprint_text.rstrip() + "\n", table, table_text)
     return fp_file
 
 

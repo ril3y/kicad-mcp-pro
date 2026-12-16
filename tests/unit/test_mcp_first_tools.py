@@ -667,6 +667,14 @@ async def test_import_routes_builds_through_vias_and_refuses_partial_spans(
         assert "Bogus.Cu" in result
         assert created == []
 
+    (routing / "silk.ses").write_text(session(through, "F.SilkS"), encoding="utf-8")
+    result = await call_tool_text(
+        server, "pcb_import_routes", {"ses_path": "output/routing/silk.ses"}
+    )
+    assert result.startswith("Routes not imported"), result
+    assert "F.SilkS" in result
+    assert created == []
+
     (routing / "badlayer.ses").write_text(session(through, "Nowhere.Cu"), encoding="utf-8")
     result = await call_tool_text(
         server, "pcb_import_routes", {"ses_path": "output/routing/badlayer.ses"}

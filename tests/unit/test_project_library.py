@@ -271,3 +271,83 @@ def test_a_failed_write_leaves_the_old_files_whole(
     assert table.read_text(encoding="utf-8") == table_text
     leftovers = [p.name for p in lib_file.parent.iterdir()] + [p.name for p in tmp_path.iterdir()]
     assert not [name for name in leftovers if name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("block", ['junk (symbol "Bar")', '(symbol "Bar") trailing'])
+def test_text_outside_the_symbol_block_is_refused(tmp_path: Path, block: str) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", block)
+    assert lib_file.read_text(encoding="utf-8") == _TWO_UNIT_LIB
+
+
+def test_a_failed_table_write_puts_the_library_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+    real_replace = project_library.os.replace
+
+    def table_fails(src: str, dst: object) -> None:
+        if Path(str(dst)).name == "sym-lib-table":
+            raise OSError("No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(project_library.os, "replace", table_fails)
+    with pytest.raises(OSError, match="No space"):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert lib_file.read_text(encoding="utf-8") == _TWO_UNIT_LIB
+    assert not (tmp_path / "sym-lib-table").exists()
+
+
+def test_a_failed_table_write_removes_a_new_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_replace = project_library.os.replace
+
+    def table_fails(src: str, dst: object) -> None:
+        if Path(str(dst)).name == "sym-lib-table":
+            raise OSError("No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(project_library.os, "replace", table_fails)
+    with pytest.raises(OSError):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert not project_library.symbol_library_file(tmp_path, "Parts").exists()
+
+
+@pytest.mark.parametrize(
+    "table_text",
+    [
+        "(sym_lib_table\n\t(version 7)\n",  # unclosed
+        "(sym_lib_table\n\t(version 7)\n)\n(stray)\n",  # trailing garbage
+        "(fp_lib_table\n\t(version 7)\n)\n",  # wrong kind of table
+    ],
+)
+def test_a_bad_table_stops_the_change_before_anything_is_written(
+    tmp_path: Path, table_text: str
+) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+    (tmp_path / "sym-lib-table").write_text(table_text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="sym-lib-table"):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert lib_file.read_text(encoding="utf-8") == _TWO_UNIT_LIB
+    assert (tmp_path / "sym-lib-table").read_text(encoding="utf-8") == table_text
+
+
+def test_a_library_that_is_not_utf8_is_refused(tmp_path: Path) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    raw = _TWO_UNIT_LIB.encode("utf-8").replace(b'"test"', b'"t\xffst"')
+    lib_file.write_bytes(raw)
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert lib_file.read_bytes() == raw
