@@ -459,12 +459,15 @@ def register(mcp: FastMCP) -> None:
 
         if additions or replacements:
             _transactional_board_write(
-                lambda current: _replace_board_blocks(current, replacements, additions)
+                lambda current: _replace_board_blocks(current, replacements, additions),
+                allow_open_board=payload.allow_open_board,
             )
 
         auto_place_note = ""
         if (additions or replacements) and payload.auto_place:
-            auto_place_note = _auto_place_force_directed_board_file(grid_mm=1.0, max_seconds=30.0)
+            auto_place_note = _auto_place_force_directed_board_file(
+                grid_mm=1.0, max_seconds=30.0, allow_open_board=payload.allow_open_board
+            )
 
         reload_note = (
             _reload_board_after_file_sync()

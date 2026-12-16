@@ -293,7 +293,10 @@ def register(mcp: FastMCP) -> None:
                 )
             )
 
-        _transactional_board_write(lambda current: _replace_board_blocks(current, {}, additions))
+        _transactional_board_write(
+            lambda current: _replace_board_blocks(current, {}, additions),
+            allow_open_board=payload.allow_open_board,
+        )
         return "\n".join(
             [
                 f"Added {len(additions)} mounting hole(s): {', '.join(added_refs)}.",
@@ -341,7 +344,10 @@ def register(mcp: FastMCP) -> None:
             added_refs.append(reference)
             additions.append(_fiducial_block(reference, x_mm, y_mm, payload.diameter_mm))
 
-        _transactional_board_write(lambda current: _replace_board_blocks(current, {}, additions))
+        _transactional_board_write(
+            lambda current: _replace_board_blocks(current, {}, additions),
+            allow_open_board=payload.allow_open_board,
+        )
         return "\n".join(
             [
                 f"Added {len(additions)} fiducial mark(s): {', '.join(added_refs)}.",

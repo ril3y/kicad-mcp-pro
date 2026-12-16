@@ -117,7 +117,8 @@ def register(mcp: FastMCP) -> None:
 
         if replacements or additions:
             _transactional_board_write(
-                lambda current: _replace_board_blocks(current, replacements, additions)
+                lambda current: _replace_board_blocks(current, replacements, additions),
+                allow_open_board=payload.allow_open_board,
             )
 
         lines = [
@@ -227,7 +228,10 @@ def register(mcp: FastMCP) -> None:
                 f"({str(entry['value'])}, {status_mark})"
             )
 
-        _transactional_board_write(lambda current: _replace_board_blocks(current, replacements, []))
+        _transactional_board_write(
+            lambda current: _replace_board_blocks(current, replacements, []),
+            allow_open_board=payload.allow_open_board,
+        )
 
         lines = [
             f"Placed {moved} decoupling capacitor(s) near {payload.ic_ref}.",
@@ -317,7 +321,10 @@ def register(mcp: FastMCP) -> None:
         if not replacements:
             return "No existing footprints were moved by functional grouping."
 
-        _transactional_board_write(lambda current: _replace_board_blocks(current, replacements, []))
+        _transactional_board_write(
+            lambda current: _replace_board_blocks(current, replacements, []),
+            allow_open_board=payload.allow_open_board,
+        )
         lines = [
             f"Functional groups placed: {len(payload.groups)}",
             f"Footprints moved: {moved}",
@@ -376,7 +383,10 @@ def register(mcp: FastMCP) -> None:
                 rotation=int(entry["rotation"]),
             )
 
-        _transactional_board_write(lambda current: _replace_board_blocks(current, replacements, []))
+        _transactional_board_write(
+            lambda current: _replace_board_blocks(current, replacements, []),
+            allow_open_board=payload.allow_open_board,
+        )
         lines = [
             f"Aligned {len(ordered_refs)} footprint(s) along the {payload.axis}-axis.",
             f"Origin spacing: {payload.spacing_mm:.2f} mm",

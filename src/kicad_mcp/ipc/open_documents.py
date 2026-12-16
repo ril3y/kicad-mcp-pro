@@ -21,8 +21,13 @@ Kind = Literal["board", "schematic"]
 
 
 def _socket_for(kind: Kind) -> str | None:
-    """KiCad's socket for ``kind``, or None when no KiCad can have it open (headless
-    mode with no server of that kind running)."""
+    """The socket of the KiCad that edits ``kind`` documents, or None when no KiCad
+    can have one open (headless mode with no server of that kind running).
+
+    Each kind is asked of the KiCad its own client talks to: boards go through
+    KiCadSession and kipy (the configured socket, else ``KICAD_API_SOCKET``, else the
+    platform default), schematics through the master client's choice.
+    """
     from . import headless
     from ._master_client import default_socket_path
 
@@ -30,7 +35,14 @@ def _socket_for(kind: Kind) -> str | None:
         if kind not in headless.status():
             return None
         return headless.socket_for(kind)
-    return default_socket_path()
+    if kind == "schematic":
+        return default_socket_path()
+    import kipy.kicad
+
+    from kicad_mcp.connection import _get_session
+
+    chosen = _get_session().build_kwargs().get("socket_path")
+    return str(chosen) if chosen else kipy.kicad._default_socket_path()
 
 
 def open_documents(kind: Kind, *, timeout_ms: int = 5_000) -> list[Any] | None:

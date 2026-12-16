@@ -603,7 +603,30 @@ def run_auto_refill_zones() -> str:
         return f"Zone refill failed: {exc}"
 
 
-def _transactional_board_write(mutator: Callable[[str], str]) -> str:
+class BoardFileOpenError(ValueError):
+    """The board file may be open in KiCad, so writing it was refused."""
+
+
+def _refuse_if_board_file_open(operation: str = "board file edit") -> None:
+    """Raise :class:`BoardFileOpenError` unless KiCad is known not to have the board open."""
+    if _board_file_may_be_open():
+        raise BoardFileOpenError(
+            f"Refusing the {operation}: the board file may be open in KiCad, whose next "
+            "save would undo it. Close the board in KiCad first, or rerun with "
+            "allow_open_board=True where the tool offers it, to have KiCad reload the file."
+        )
+
+
+def _transactional_board_write(
+    mutator: Callable[[str], str], *, allow_open_board: bool = False
+) -> str:
+    """Rewrite the configured board file through ``mutator``.
+
+    Refused while KiCad may have the board open, unless the caller has the user's
+    ``allow_open_board=True`` and reloads the board in KiCad afterwards.
+    """
+    if not allow_open_board:
+        _refuse_if_board_file_open()
     board_file = _get_pcb_file_for_sync()
     current = _normalize_board_content(board_file.read_text(encoding="utf-8", errors="ignore"))
     updated = mutator(current)
@@ -983,6 +1006,7 @@ def _auto_place_force_directed_board_file(
     *,
     grid_mm: float = 1.0,
     max_seconds: float = 30.0,
+    allow_open_board: bool = False,
 ) -> str:
     board_file = _get_pcb_file_for_sync()
     board_content = _normalize_board_content(
@@ -1036,7 +1060,10 @@ def _auto_place_force_directed_board_file(
             y_mm=placed.y,
             rotation=int(entry["rotation"]),
         )
-    _transactional_board_write(lambda current: _replace_board_blocks(current, replacements, []))
+    _transactional_board_write(
+        lambda current: _replace_board_blocks(current, replacements, []),
+        allow_open_board=allow_open_board,
+    )
     return (
         "Force-directed auto-placement completed after PCB sync: "
         f"{len(replacements)} footprint(s), {len(nets)} weighted net(s)."

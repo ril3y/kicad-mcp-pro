@@ -60,6 +60,7 @@ from .pcb import (
     _matches_layer_filter,
     _matches_layer_filter_name,
     _paginate,
+    _refuse_if_board_file_open,
     _reload_board_after_file_sync,
     _required_creepage_mm,
     _resolve_read_source,
@@ -751,6 +752,9 @@ def register(mcp: FastMCP) -> None:
         if copper_count < 2:
             raise ValueError("A valid stackup needs at least two copper layers.")
 
+        # Before anything is written: the board write below is refused anyway while
+        # KiCad may have the board open, and the saved state must not disagree with it.
+        _refuse_if_board_file_open("stackup change")
         state_path = _write_stackup_state(payload.layers)
         _transactional_board_write(lambda current: _apply_stackup_to_board(current, payload.layers))
         reload_message = _reload_board_after_file_sync()
