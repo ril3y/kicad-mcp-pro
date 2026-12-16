@@ -74,6 +74,7 @@ from ..utils.ampacity import (
     ipc2221_current_capacity_a,
     recommended_fuse_rating_a,
 )
+from ..utils.arc_geometry import arc_bounds, arc_points, distance_to_arc
 from ..utils.board_tracks import TrackSegment, segments_for_net
 from ..utils.cache import clear_ttl_cache, ttl_cache
 from ..utils.impedance import TraceType, copper_thickness_mm, trace_impedance
@@ -2324,6 +2325,54 @@ def _apply_board_design_rules(payload: SetDesignRulesInput) -> Path:
     return path
 
 
+def _track_arc_mm(
+    track: Any,  # noqa: ANN401 - kipy Track or ArcTrack
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None:
+    """(start, mid, end) in mm for an arc track; None for a straight one."""
+    mid = getattr(track, "mid", None)
+    if mid is None:
+        return None
+    return (
+        (nm_to_mm(track.start.x), nm_to_mm(track.start.y)),
+        (nm_to_mm(mid.x), nm_to_mm(mid.y)),
+        (nm_to_mm(track.end.x), nm_to_mm(track.end.y)),
+    )
+
+
+def _track_bounds_mm(track: Any) -> tuple[float, float, float, float]:  # noqa: ANN401
+    """(min_x, min_y, max_x, max_y) of the copper centreline, following an arc's bulge."""
+    arc = _track_arc_mm(track)
+    if arc is not None:
+        return arc_bounds(*arc)
+    xs = (nm_to_mm(track.start.x), nm_to_mm(track.end.x))
+    ys = (nm_to_mm(track.start.y), nm_to_mm(track.end.y))
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _track_distance_mm(track: Any, x: float, y: float) -> float:  # noqa: ANN401
+    """Distance from (x, y) to the track's centreline: the curve for an arc."""
+    arc = _track_arc_mm(track)
+    if arc is not None:
+        return distance_to_arc(x, y, *arc)
+    ax, ay = nm_to_mm(track.start.x), nm_to_mm(track.start.y)
+    bx, by = nm_to_mm(track.end.x), nm_to_mm(track.end.y)
+    dx, dy = bx - ax, by - ay
+    span = dx * dx + dy * dy
+    along = 0.0 if span == 0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / span))
+    return float(((x - ax - along * dx) ** 2 + (y - ay - along * dy) ** 2) ** 0.5)
+
+
+def _track_points_mm(track: Any) -> list[tuple[float, float]]:  # noqa: ANN401
+    """The centreline as a polyline: the two ends, or points along an arc."""
+    arc = _track_arc_mm(track)
+    if arc is not None:
+        return arc_points(*arc, max_step_mm=0.25)
+    return [
+        (nm_to_mm(track.start.x), nm_to_mm(track.start.y)),
+        (nm_to_mm(track.end.x), nm_to_mm(track.end.y)),
+    ]
+
+
 def register(mcp: FastMCP) -> None:
     """Register PCB tools."""
 
@@ -3803,16 +3852,12 @@ def register(mcp: FastMCP) -> None:
         kept: list[tuple[str, float, float, float, float, float]] = []
         for track in cast(Iterable[Any], board.get_tracks()):
             if str(track.net.name) in keep:
-                kept.append(
-                    (
-                        BoardLayer.Name(track.layer).removeprefix("BL_"),
-                        nm_to_mm(track.start.x),
-                        nm_to_mm(track.start.y),
-                        nm_to_mm(track.end.x),
-                        nm_to_mm(track.end.y),
-                        nm_to_mm(track.width) / 2,
-                    )
-                )
+                layer = BoardLayer.Name(track.layer).removeprefix("BL_")
+                half_width = nm_to_mm(track.width) / 2
+                # An arc is handed over as short straight pieces along its curve.
+                points = _track_points_mm(track)
+                for (ax, ay), (bx, by) in zip(points, points[1:], strict=False):
+                    kept.append((layer, ax, ay, bx, by, half_width))
         for via in cast(Iterable[Any], board.get_vias()):
             if str(via.net.name) in keep:
                 x, y = nm_to_mm(via.position.x), nm_to_mm(via.position.y)
@@ -3830,24 +3875,15 @@ def register(mcp: FastMCP) -> None:
         doomed: list[Any] = []
         nets: set[str] = set()
 
-        def near(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
-            dx, dy = bx - ax, by - ay
-            span = dx * dx + dy * dy
-            along = (
-                0.0 if span == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / span))
-            )
-            return ((px - ax - along * dx) ** 2 + (py - ay - along * dy) ** 2) ** 0.5
-
         for track in cast(Iterable[Any], board.get_tracks()):
             name = str(track.net.name)
             if name in keep:
                 continue
             layer = BoardLayer.Name(track.layer).removeprefix("BL_")
-            ax, ay = nm_to_mm(track.start.x), nm_to_mm(track.start.y)
-            bx, by = nm_to_mm(track.end.x), nm_to_mm(track.end.y)
             limit = reach_mm + nm_to_mm(track.width) / 2
+            # Measured to the real curve of an arc, not its chord.
             if any(
-                place[0] == layer and near(place[1], place[2], ax, ay, bx, by) < limit
+                place[0] == layer and _track_distance_mm(track, place[1], place[2]) < limit
                 for place in places
             ):
                 doomed.append(track)
@@ -4992,6 +5028,11 @@ def register(mcp: FastMCP) -> None:
         def shifted(point: Any) -> Vector2:  # noqa: ANN401
             return Vector2.from_xy(point.x + delta.x, point.y + delta.y)
 
+        def track_inside(track: Any) -> bool:  # noqa: ANN401
+            # An arc counts only if its bulge is inside, not just its ends.
+            min_x, min_y, max_x, max_y = _track_bounds_mm(track)
+            return left <= min_x and max_x <= right and top <= min_y and max_y <= bottom
+
         board = get_board()
         moved: list[Any] = []
         counts = {"footprints": 0, "tracks": 0, "vias": 0, "zones": 0}
@@ -5001,9 +5042,11 @@ def register(mcp: FastMCP) -> None:
                 moved.append(footprint)
                 counts["footprints"] += 1
         for track in cast(Iterable[Any], board.get_tracks()):
-            if inside(track.start) and inside(track.end):
+            if track_inside(track):
                 track.start = shifted(track.start)
                 track.end = shifted(track.end)
+                if getattr(track, "mid", None) is not None:
+                    track.mid = shifted(track.mid)
                 moved.append(track)
                 counts["tracks"] += 1
         for via in cast(Iterable[Any], board.get_vias()):
@@ -5043,11 +5086,16 @@ def register(mcp: FastMCP) -> None:
             x, y = nm_to_mm(point.x), nm_to_mm(point.y)
             return left <= x <= right and top <= y <= bottom
 
+        def track_inside(track: Any) -> bool:  # noqa: ANN401
+            # An arc counts only if its bulge is inside, not just its ends.
+            min_x, min_y, max_x, max_y = _track_bounds_mm(track)
+            return left <= min_x and max_x <= right and top <= min_y and max_y <= bottom
+
         board = get_board()
         doomed: list[Any] = []
         counts = {"tracks": 0, "vias": 0, "zones": 0}
         for track in cast(Iterable[Any], board.get_tracks()):
-            if inside(track.start) and inside(track.end):
+            if track_inside(track):
                 doomed.append(track.id)
                 counts["tracks"] += 1
         for via in cast(Iterable[Any], board.get_vias()):

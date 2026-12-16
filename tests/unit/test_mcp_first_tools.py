@@ -310,6 +310,87 @@ async def test_block_tools_take_only_what_lies_inside(
     assert set(board.removed) == {"t-in", "v-in"}
 
 
+class _Arc(_Thing):
+    def __init__(self, ident: str, *points: tuple[float, float]) -> None:
+        super().__init__(ident, points[0], points[2])
+        self.mid = _Point(*points[1])
+
+
+@pytest.mark.anyio
+async def test_block_tools_judge_arcs_by_their_curve(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An arc moves with its midpoint and counts as inside only if its bulge is."""
+    from contextlib import contextmanager
+
+    from kicad_mcp.tools import pcb
+
+    # Ends at y=0, bulging to y=5: inside a box spanning y -1..1 by its ends only.
+    bulging = _Arc("arc-out", (0, 0), (5, 5), (10, 0))
+    # Ends at y=0, bulging to y=0.5: wholly inside the same box.
+    shallow = _Arc("arc-in", (0, 0), (5, 0.5), (10, 0))
+
+    class Board:
+        def __init__(self) -> None:
+            self.updated: list[object] = []
+            self.removed: list[object] = []
+
+        def get_footprints(self) -> list[object]:
+            return []
+
+        def get_tracks(self) -> list[object]:
+            return [bulging, shallow]
+
+        def get_vias(self) -> list[object]:
+            return []
+
+        def get_zones(self) -> list[object]:
+            return []
+
+        def update_items(self, items: list[object]) -> None:
+            self.updated = list(items)
+
+        def remove_items_by_id(self, ids: list[object]) -> None:
+            self.removed = list(ids)
+
+    board = Board()
+
+    @contextmanager
+    def transaction():  # noqa: ANN202
+        yield board
+
+    monkeypatch.setattr(pcb, "get_board", lambda: board)
+    monkeypatch.setattr(pcb, "board_transaction", transaction)
+    server = build_server("full")
+    box = {"x1_mm": -1, "y1_mm": -1, "x2_mm": 11, "y2_mm": 1}
+
+    deleted = await call_tool_text(server, "pcb_delete_block_copper", box)
+    assert "Deleted 1 tracks" in deleted
+    assert board.removed == ["arc-in"]
+
+    moved = await call_tool_text(server, "pcb_move_block", {**box, "dx_mm": 20, "dy_mm": 0})
+    assert "1 tracks" in moved
+    assert [item.id for item in board.updated] == ["arc-in"]
+    assert (shallow.start.x, shallow.mid.x, shallow.end.x) == (20_000_000, 25_000_000, 30_000_000)
+    assert shallow.mid.y == 500_000
+    assert bulging.mid.x == 5_000_000
+
+
+def test_track_geometry_uses_the_arc_not_its_chord() -> None:
+    from kicad_mcp.tools import pcb
+
+    arc = _Arc("a", (0, 0), (5, 5), (10, 0))
+    straight = _Thing("t", (0, 0), (10, 0))
+    # 0.5 mm above the chord, 4.5 mm from the curve.
+    assert pcb._track_distance_mm(arc, 5.0, 0.5) == pytest.approx(4.5)
+    assert pcb._track_distance_mm(straight, 5.0, 0.5) == pytest.approx(0.5)
+    assert pcb._track_bounds_mm(arc) == pytest.approx((0.0, 0.0, 10.0, 5.0))
+    points = pcb._track_points_mm(arc)
+    assert len(points) > 2
+    assert max(y for _x, y in points) == pytest.approx(5.0, abs=0.05)
+    assert pcb._track_points_mm(straight) == [(0.0, 0.0), (10.0, 0.0)]
+
+
 def test_only_parentless_headless_servers_count_as_orphans() -> None:
     from kicad_mcp.ipc import headless
 
