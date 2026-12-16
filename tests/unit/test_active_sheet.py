@@ -4,7 +4,7 @@ import pytest
 
 from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentSpecifier, DocumentType
 from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import SchematicHierarchyResponse
-from kicad_mcp.ipc import runtime_gate
+from kicad_mcp.ipc import runtime_gate, sch_gate
 from kicad_mcp.ipc.runtime_gate import SchematicIPCRequiredError
 
 
@@ -131,7 +131,7 @@ def test_delete_items_matches_wires_and_labels_by_position(
             deleted.extend(item.value for item in command.item_ids)  # type: ignore[attr-defined]
             return _confirm_all(command)
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     done = runtime_gate.route_schematic_delete_items(
         wires=[[30.48, 20.32, 10.16, 20.32], [1.27, 1.27, 2.54, 1.27]],
         labels=[{"name": "LED_EN", "x": 10.16, "y": 20.32}, {"name": "LED_EN", "x": 0, "y": 0}],
@@ -331,7 +331,7 @@ def test_delete_items_never_deletes_a_bus_or_graphic_line(
     bus = _line("bus-1", SchematicLineType.SLT_BUS, 1, 2, 3, 4)
     graphic = _line("gfx-1", SchematicLineType.SLT_GRAPHIC, 1, 2, 3, 4)
     client = _LinesClient([bus, graphic])
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
     done = runtime_gate.route_schematic_delete_items(
         wires=[[1, 2, 3, 4], [3, 4, 1, 2]], kicad_factory=lambda: client
@@ -348,7 +348,7 @@ def test_delete_items_sends_and_counts_a_wire_once_when_named_twice(
     from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import SchematicLineType
 
     client = _LinesClient([_line("w-1", SchematicLineType.SLT_WIRE, 1, 2, 3, 4)])
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
     done = runtime_gate.route_schematic_delete_items(
         wires=[[1, 2, 3, 4], [3, 4, 1, 2]], kicad_factory=lambda: client
@@ -381,7 +381,7 @@ def test_delete_items_counts_only_what_kicad_confirms(monkeypatch: pytest.Monkey
         _line("w-1", SchematicLineType.SLT_WIRE, 1, 2, 3, 4),
         _line("w-2", SchematicLineType.SLT_WIRE, 5, 6, 7, 8),
     ]
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
     done = runtime_gate.route_schematic_delete_items(
         wires=[[1, 2, 3, 4], [5, 6, 7, 8]], kicad_factory=lambda: _LinesClient(wires, stale_second)
@@ -439,7 +439,7 @@ def test_sheet_pins_refuse_before_reading_when_no_root_is_reported(
                 return reply
             return super().send(command, response_cls)
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     with pytest.raises(SchematicIPCRequiredError, match="root sheet"):
         runtime_gate.route_schematic_add_sheet_pins(
             "A", [{"name": "X"}], kicad_factory=lambda: Client(root=False)

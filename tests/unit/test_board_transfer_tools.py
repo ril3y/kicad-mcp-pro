@@ -173,7 +173,7 @@ def test_sheet_block_grows_to_hold_its_pins(monkeypatch: pytest.MonkeyPatch) -> 
     from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
         SchematicHierarchyResponse,
     )
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
     from kicad_mcp.ipc._master_client import MasterAny
 
     block = sch_types.SheetSymbol()
@@ -203,7 +203,7 @@ def test_sheet_block_grows_to_hold_its_pins(monkeypatch: pytest.MonkeyPatch) -> 
             sent["update"] = command
             return _acknowledged(command)
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     names = [f"SIG{index}" for index in range(10)]
     results = runtime_gate.route_schematic_add_sheet_pins(
         "Controller",
@@ -294,9 +294,9 @@ def _block_with_left_pin_at(offset_mm: float) -> Any:  # noqa: ANN401
 
 
 def test_automatic_sheet_pin_skips_an_occupied_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {}
     # A sits in the second slot (5.08 mm); B must take the free first slot, not 5.08.
     results = runtime_gate.route_schematic_add_sheet_pins(
@@ -312,9 +312,9 @@ def test_automatic_sheet_pin_skips_a_slot_taken_earlier_in_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     block = _block_with_left_pin_at(2.54)
     del block.pins[:]
     sent: dict[str, Any] = {}
@@ -333,9 +333,9 @@ def test_automatic_sheet_pin_skips_a_slot_taken_earlier_in_the_call(
 def test_explicit_sheet_pin_on_an_occupied_position_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {}
     with pytest.raises(ValueError, match="'B'.*already has pin 'A'"):
         runtime_gate.route_schematic_add_sheet_pins(
@@ -348,9 +348,9 @@ def test_explicit_sheet_pin_on_an_occupied_position_is_refused(
 
 def test_sheet_block_grows_to_the_lowest_allocated_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     # Existing pin low on the block at 17.78 mm (slot 7); seven new pins fill slots 1-6
     # and then slot 8, so the block must reach 8 * 2.54 + 2.54 = 22.86 mm.
     sent: dict[str, Any] = {}
@@ -368,9 +368,9 @@ def test_sheet_block_grows_to_the_lowest_allocated_pin(monkeypatch: pytest.Monke
 
 def test_sheet_pin_named_twice_in_one_call_is_added_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {}
     results = runtime_gate.route_schematic_add_sheet_pins(
         "Controller",
@@ -396,9 +396,9 @@ def _with_bottom_pin(block: Any) -> Any:  # noqa: ANN401
 
 def test_block_with_a_bottom_pin_is_not_grown(monkeypatch: pytest.MonkeyPatch) -> None:
     # Growing the block would move the bottom pin away from its wire.
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {}
     block = _with_bottom_pin(_block_with_left_pin_at(5.08))
     with pytest.raises(ValueError, match="bottom edge.*BOT"):
@@ -412,9 +412,9 @@ def test_block_with_a_bottom_pin_is_not_grown(monkeypatch: pytest.MonkeyPatch) -
 
 def test_block_with_a_bottom_pin_takes_pins_that_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {}
     block = _with_bottom_pin(_block_with_left_pin_at(5.08))
     runtime_gate.route_schematic_add_sheet_pins(
@@ -430,10 +430,10 @@ def test_block_with_a_bottom_pin_takes_pins_that_fit(monkeypatch: pytest.MonkeyP
 
 
 def test_sheet_pin_update_needs_kicad_to_confirm_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
     from kicad_mcp.ipc._master_client import ApiError
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     sent: dict[str, Any] = {"silent": True}
     with pytest.raises(ApiError, match="did not apply"):
         runtime_gate.route_schematic_add_sheet_pins(
@@ -446,9 +446,9 @@ def test_sheet_pin_update_needs_kicad_to_confirm_it(monkeypatch: pytest.MonkeyPa
 def test_explicit_positions_are_reserved_before_automatic_pins(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc import runtime_gate, sch_gate
 
-    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     block = _block_with_left_pin_at(2.54)
     del block.pins[:]
     sent: dict[str, Any] = {}

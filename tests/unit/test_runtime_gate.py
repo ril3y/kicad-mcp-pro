@@ -77,7 +77,7 @@ from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
     SchematicText,
     SchematicTextBox,
 )
-from kicad_mcp.ipc import runtime_gate
+from kicad_mcp.ipc import runtime_gate, sch_create
 from kicad_mcp.ipc._master_client import ApiError, MasterAny
 from kicad_mcp.ipc.runtime_gate import (
     SCH_IPC_FORCE_ENV,
@@ -1052,7 +1052,7 @@ def test_route_place_symbol_reraises_when_library_stays_invalid(
 ) -> None:
     from kicad_mcp._master_proto.mp.common.types.library_types_pb2 import LLS_INVALID
 
-    monkeypatch.setattr(runtime_gate, "LIBRARY_LOAD_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sch_create, "LIBRARY_LOAD_TIMEOUT_S", 0.3)
     client = _not_found_once_client(library_status=LLS_INVALID)
     with pytest.raises(ApiError, match="not found"):
         route_schematic_place_symbol(
