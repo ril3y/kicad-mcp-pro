@@ -185,3 +185,34 @@ def test_each_listing_asks_the_kicad_its_own_client_talks_to(
     finally:
         monkeypatch.delenv("KICAD_MCP_KICAD_SOCKET_PATH", raising=False)
         reset_config()
+
+
+@pytest.mark.anyio
+async def test_a_failed_profile_save_never_leaves_the_old_profile_in_charge(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex: with the save failing, impedance kept using the old 0.8 mm core."""
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb, pcb_read_tools
+
+    _listing(monkeypatch, "closed", sample_project)
+    server = build_server("pcb")
+    old = [dict(layer) for layer in _STACKUP]
+    old[1]["thickness_mm"] = 0.8
+    await call_tool_text(server, "pcb_set_stackup", {"layers": old})
+    profile = pcb._stackup_state_path()
+    assert '"thickness_mm": 0.8' in profile.read_text(encoding="utf-8")
+
+    def failing_save(layers: object) -> Path:
+        raise PermissionError("read-only folder")
+
+    monkeypatch.setattr(pcb_read_tools, "_write_stackup_state", failing_save)
+    text = await call_tool_text(server, "pcb_set_stackup", {"layers": _STACKUP})
+
+    assert "not saved (read-only folder); the old profile was removed" in text
+    assert not profile.exists()
+    impedance = await call_tool_text(
+        server, "pcb_get_impedance_for_trace", {"width_mm": 0.2, "layer_name": "F_Cu"}
+    )
+    assert "0.8000" not in impedance
+    assert "1.5000" in impedance

@@ -63,6 +63,7 @@ from .pcb import (
     _refuse_if_board_file_open,
     _required_creepage_mm,
     _resolve_read_source,
+    _stackup_state_path,
     _total_stackup_thickness_mm,
     _transactional_board_write,
     _write_stackup_state,
@@ -759,7 +760,19 @@ def register(mcp: FastMCP) -> None:
         try:
             state_path: object = _write_stackup_state(payload.layers)
         except OSError as exc:
-            state_path = f"not saved ({exc}); the board file has the new stackup"
+            # A profile from before would now disagree with the board and be trusted
+            # by offline reads (impedance), so it goes; the board is read instead.
+            stale = _stackup_state_path()
+            try:
+                stale.unlink(missing_ok=True)
+                state_path = (
+                    f"not saved ({exc}); the old profile was removed, so the board file is used"
+                )
+            except OSError as removal:
+                state_path = (
+                    f"not saved ({exc}), and the old profile {stale} could not be removed "
+                    f"({removal}): it no longer matches the board, delete it by hand"
+                )
         reload_message = (
             "The board file was changed while KiCad did not have it open. If it is open "
             "now, reload it there before editing."

@@ -250,11 +250,11 @@ def _stackup_state_path() -> Path:
 
 
 def _write_stackup_state(layers: list[StackupLayerSpec]) -> Path:
+    """Save the stackup profile in one step, so a failure never leaves half a file."""
+    from ..utils.files import write_atomic
+
     path = _stackup_state_path()
-    path.write_text(
-        json.dumps([layer.model_dump() for layer in layers], indent=2),
-        encoding="utf-8",
-    )
+    write_atomic(path, json.dumps([layer.model_dump() for layer in layers], indent=2))
     return path
 
 
