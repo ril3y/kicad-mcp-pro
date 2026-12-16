@@ -564,19 +564,32 @@ def _validate_board_text(content: str) -> None:
         raise ValueError("Refusing to write an invalid PCB file with unbalanced parentheses.")
 
 
-def _get_pcb_file_for_sync() -> Path:
+def _pcb_path_for_sync() -> Path:
+    """The board file file-based tools work on, without creating it.
+
+    The configured board, else the project's ``<name>.kicad_pcb``.
+    """
     cfg = get_config()
     if cfg.pcb_file is not None:
-        path = cfg.pcb_file
-    elif cfg.project_file is not None:
+        return Path(cfg.pcb_file)
+    if cfg.project_file is not None:
         path = cfg.project_file.with_suffix(".kicad_pcb")
         cfg.pcb_file = path
-    else:
-        raise ValueError(
-            "No PCB file is configured. Call kicad_set_project() or set KICAD_MCP_PCB_FILE."
-        )
-    if not path.exists():
-        path.write_text(_default_board_text(), encoding="utf-8")
+        return path
+    raise ValueError(
+        "No PCB file is configured. Call kicad_set_project() or set KICAD_MCP_PCB_FILE."
+    )
+
+
+def _get_pcb_file_for_sync() -> Path:
+    """:func:`_pcb_path_for_sync`, created as an empty board when it does not exist."""
+    path = _pcb_path_for_sync()
+    try:
+        # "x": never truncate a board that appeared since the check.
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(_default_board_text())
+    except FileExistsError:
+        pass
     return path
 
 
@@ -740,7 +753,10 @@ def _board_file_may_be_open() -> bool:
     relation = open_board_relation()
     if relation not in ("closed", "different"):
         return True
-    pcb_file = get_config().pcb_file
+    try:
+        pcb_file: Path | None = _pcb_path_for_sync()  # the file a writer would write
+    except ValueError:
+        pcb_file = None
     locked = pcb_file is not None and lock_file(pcb_file).exists()
     if locked:
         logger.debug("board_locked_by_kicad", board=str(pcb_file))

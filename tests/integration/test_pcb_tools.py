@@ -1876,7 +1876,10 @@ async def test_pcb_set_stackup_persists_file_and_supports_impedance_lookup(
     assert "dielectric_1" in stackup
     assert "Trace impedance from current stackup" in impedance
     assert "Layer: F_Cu" in impedance
-    mock_board.revert.assert_called_once()
+    # Codex: no reload. KiCad did not have the board open when it was written, and
+    # reverting a board it opened since would drop that new work.
+    mock_board.revert.assert_not_called()
+    assert "reload it there before editing" in configured
 
 
 @pytest.mark.anyio

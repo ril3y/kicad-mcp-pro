@@ -61,7 +61,6 @@ from .pcb import (
     _matches_layer_filter_name,
     _paginate,
     _refuse_if_board_file_open,
-    _reload_board_after_file_sync,
     _required_creepage_mm,
     _resolve_read_source,
     _total_stackup_thickness_mm,
@@ -752,12 +751,19 @@ def register(mcp: FastMCP) -> None:
         if copper_count < 2:
             raise ValueError("A valid stackup needs at least two copper layers.")
 
-        # Before anything is written: the board write below is refused anyway while
-        # KiCad may have the board open, and the saved state must not disagree with it.
+        # The board first, checked again by the writer; the saved profile only once the
+        # board has it, so the two never disagree. No reload: KiCad did not have the
+        # board open, and if it opened it since, reverting would drop that new work.
         _refuse_if_board_file_open("stackup change")
-        state_path = _write_stackup_state(payload.layers)
         _transactional_board_write(lambda current: _apply_stackup_to_board(current, payload.layers))
-        reload_message = _reload_board_after_file_sync()
+        try:
+            state_path: object = _write_stackup_state(payload.layers)
+        except OSError as exc:
+            state_path = f"not saved ({exc}); the board file has the new stackup"
+        reload_message = (
+            "The board file was changed while KiCad did not have it open. If it is open "
+            "now, reload it there before editing."
+        )
         return "\n".join(
             [
                 f"Configured stackup with {len(payload.layers)} layers.",

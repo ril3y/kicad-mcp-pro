@@ -36,6 +36,19 @@ _STACKUP = [
 ]
 
 
+def _stackup_spies(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record profile writes and any reload or revert of the board in KiCad."""
+    from kicad_mcp.tools import pcb, pcb_read_tools
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        pcb_read_tools, "_write_stackup_state", lambda layers: calls.append("state") or "state"
+    )
+    monkeypatch.setattr(pcb, "_reload_board_after_file_sync", lambda: calls.append("revert"))
+    monkeypatch.setattr(pcb, "get_board", lambda: calls.append("get_board"))
+    return calls
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("state", ["open", "no_answer", "locked", "closed"])
 async def test_set_stackup_writes_nothing_while_the_board_may_be_open(
@@ -43,27 +56,76 @@ async def test_set_stackup_writes_nothing_while_the_board_may_be_open(
 ) -> None:
     """Codex: pcb_set_stackup wrote the profile and board, then reverted the editor."""
     from kicad_mcp.server import build_server
-    from kicad_mcp.tools import pcb, pcb_read_tools
 
     _listing(monkeypatch, state, sample_project)
-    calls: list[str] = []
-    monkeypatch.setattr(
-        pcb_read_tools, "_write_stackup_state", lambda layers: calls.append("state") or "state"
-    )
-    monkeypatch.setattr(
-        pcb_read_tools, "_reload_board_after_file_sync", lambda: calls.append("revert") or "ok"
-    )
+    calls = _stackup_spies(monkeypatch)
     before = (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8")
 
     text = await call_tool_text(build_server("pcb"), "pcb_set_stackup", {"layers": _STACKUP})
 
     after = (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8")
     if state == "closed":
-        assert calls == ["state", "revert"] and after != before
+        # Board, then profile; never a reload: KiCad did not have the board open.
+        assert calls == ["state"] and after != before
     else:
         assert calls == [] and after == before
         assert "may be open in KiCad" in text
-    assert pcb.BoardFileOpenError  # exported for callers that want to catch it
+
+
+@pytest.mark.anyio
+async def test_set_stackup_keeps_the_profile_when_the_second_check_refuses(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex: closed at the first check, unknown at the writer's: the profile was saved
+    for a stackup the board never got."""
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb
+
+    answers = iter([False, True])
+    monkeypatch.setattr(pcb, "_board_file_may_be_open", lambda: next(answers))
+    calls = _stackup_spies(monkeypatch)
+    before = (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8")
+
+    text = await call_tool_text(build_server("pcb"), "pcb_set_stackup", {"layers": _STACKUP})
+
+    assert calls == []
+    assert (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8") == before
+    assert "may be open in KiCad" in text
+
+
+def test_the_lock_of_an_inferred_board_path_is_honoured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex: with only a project configured, the lock of <name>.kicad_pcb was skipped
+    and the board was created before the check."""
+    from kicad_mcp.tools import pcb
+
+    monkeypatch.setattr(
+        pcb,
+        "get_config",
+        lambda: SimpleNamespace(pcb_file=None, project_file=tmp_path / "example.kicad_pro"),
+    )
+    monkeypatch.setattr("kicad_mcp.ipc.open_documents.open_documents", lambda kind, **_: [])
+    (tmp_path / "~example.kicad_pcb.lck").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(pcb.BoardFileOpenError):
+        pcb._transactional_board_write(lambda text: text)
+    assert not (tmp_path / "example.kicad_pcb").exists()
+
+
+def test_creating_the_default_board_never_truncates_one_that_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.tools import pcb
+
+    board = tmp_path / "example.kicad_pcb"
+    monkeypatch.setattr(
+        pcb, "get_config", lambda: SimpleNamespace(pcb_file=board, project_file=None)
+    )
+    assert pcb._get_pcb_file_for_sync() == board and "kicad_pcb" in board.read_text()
+    board.write_text("(kicad_pcb (version 1) (mine))", encoding="utf-8")
+    pcb._get_pcb_file_for_sync()
+    assert board.read_text(encoding="utf-8") == "(kicad_pcb (version 1) (mine))"
 
 
 @pytest.mark.anyio
