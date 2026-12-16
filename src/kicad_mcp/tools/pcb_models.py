@@ -1,0 +1,339 @@
+"""Tools that change the 3D model paths of footprints on a board.
+
+They work on the board open in KiCad's PCB editor when that is the board asked for,
+over IPC, and otherwise on the ``.kicad_pcb`` file itself.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, cast
+
+import structlog
+from mcp.server.fastmcp import FastMCP
+
+from ..config import get_config
+from ..connection import PERSISTENCE_HINT as _PERSISTENCE_HINT
+from ..connection import KiCadConnectionError, board_transaction, get_board
+from ..utils import model_paths
+from ..utils.files import write_atomic
+from .metadata import headless_compatible
+
+logger = structlog.get_logger(__name__)
+
+_LIST_LIMIT = 40
+
+
+@dataclass
+class _Model:
+    footprint: int
+    reference: str
+    index: int
+    path: str
+
+
+@lru_cache(maxsize=4)
+def _kicad_major(cli: str) -> int:
+    from ..discovery import find_kicad_version
+
+    version = find_kicad_version(Path(cli)) or ""
+    found = re.search(r"(\d+)\.(\d+)", version)
+    if not found:
+        return 11
+    major, minor = int(found.group(1)), int(found.group(2))
+    # A development build (10.99) ships the next release's libraries.
+    return major + 1 if minor >= 99 else major
+
+
+def _target_board(pcb_path: str) -> Path:
+    cfg = get_config()
+    if pcb_path:
+        path = cfg.resolve_within_project(pcb_path)
+    elif cfg.pcb_file is not None:
+        path = cfg.pcb_file
+    elif cfg.project_file is not None:
+        path = cfg.project_file.with_suffix(".kicad_pcb")
+    else:
+        raise ValueError("No board is set. Call kicad_set_project() or pass pcb_path.")
+    if path.suffix != ".kicad_pcb" or not path.is_file():
+        raise ValueError(f"{path.name} is not a board file in the project.")
+    return path
+
+
+def _open_board_for(path: Path) -> Any | None:  # noqa: ANN401 - kipy Board
+    """The board open in KiCad if it is ``path`` (matched by file name), else None."""
+    try:
+        board = get_board()
+        name = str(board.name)
+    except (KiCadConnectionError, OSError) as exc:
+        logger.debug("board_not_open", error=str(exc))
+        return None
+    except Exception as exc:  # noqa: BLE001 - an unreadable name is not a match
+        logger.debug("board_name_unavailable", error=str(exc))
+        return None
+    return board if Path(name).name == path.name else None
+
+
+def _live_models(board: Any) -> tuple[list[Any], list[_Model]]:  # noqa: ANN401
+    footprints = list(cast(Iterable[Any], board.get_footprints()))
+    models = [
+        _Model(ordinal, str(footprint.reference_field.text.value), index, str(model.filename))
+        for ordinal, footprint in enumerate(footprints)
+        for index, model in enumerate(footprint.definition.models)
+    ]
+    return footprints, models
+
+
+def _apply_live(
+    board: Any,  # noqa: ANN401
+    footprints: list[Any],
+    changes: dict[tuple[int, int], str],
+    add: dict[int, str],
+) -> int:
+    """Set the paths on the open board; return how many footprints KiCad took back."""
+    from kipy.board_types import Footprint3DModel
+    from kipy.geometry import Vector3D
+
+    touched: dict[int, Any] = {}
+    for (ordinal, index), path in changes.items():
+        footprint = footprints[ordinal]
+        footprint.definition.models[index].filename = path
+        touched[ordinal] = footprint
+    for ordinal, path in add.items():
+        footprint = footprints[ordinal]
+        model = Footprint3DModel()
+        model.filename = path
+        model.visible = True
+        model.opacity = 1.0
+        model.scale = Vector3D.from_xyz(1.0, 1.0, 1.0)
+        footprint.definition.add_item(model)
+        touched[ordinal] = footprint
+    with board_transaction() as live:
+        returned = live.update_items(list(touched.values()))
+    return len(list(returned or []))
+
+
+def _unresolved(paths: Iterable[str], board_dir: Path, cli: Path, major: int) -> Counter[str]:
+    known = model_paths.variables(board_dir, cli, major)
+    return Counter(
+        path for path in paths if model_paths.resolve(path, board_dir, cli, major, known) is None
+    )
+
+
+def _unresolved_lines(missing: Counter[str]) -> list[str]:
+    if not missing:
+        return ["Every model path now points at a file on this machine."]
+    lines = [
+        f"Still not found on this machine: {len(missing)} model file(s), "
+        f"{sum(missing.values())} reference(s):"
+    ]
+    for path, count in sorted(missing.items())[:_LIST_LIMIT]:
+        lines.append(f"  {path}  ({count})")
+    if len(missing) > _LIST_LIMIT:
+        lines.append(f"  ... and {len(missing) - _LIST_LIMIT} more")
+    variables = sorted({name for path in missing for name in re.findall(r"\$\{([^}]+)\}", path)})
+    if variables:
+        lines.append(
+            "Path variables used by those: "
+            + ", ".join(variables)
+            + ". Define any that are missing in KiCad's Preferences > Configure Paths."
+        )
+    return lines
+
+
+def _roots(paths: Iterable[str]) -> str:
+    counts = Counter(path.replace("\\", "/").split("/")[0] or "/" for path in paths)
+    return ", ".join(f"{root} {count}" for root, count in counts.most_common())
+
+
+def register(mcp: FastMCP) -> None:
+    """Register the footprint 3D model tools."""
+
+    def where(board: Any | None, path: Path) -> str:  # noqa: ANN401
+        return f"{path.name} (open in KiCad)" if board is not None else f"{path.name} (file)"
+
+    def finish(
+        board: Any | None,  # noqa: ANN401
+        path: Path,
+        text: str | None,
+        footprints: list[Any],
+        changes: dict[tuple[int, int], str],
+        add: dict[int, str],
+    ) -> str:
+        """Apply the changes to the open board or to the file; describe the result."""
+        if board is not None:
+            confirmed = _apply_live(board, footprints, changes, add)
+            wanted = len({ordinal for ordinal, _i in changes} | set(add))
+            if confirmed != wanted:
+                return (
+                    f"KiCad confirmed {confirmed} of {wanted} footprint update(s); check "
+                    "the board before trying again."
+                )
+            return _PERSISTENCE_HINT
+        if text is None:
+            raise ValueError("the board file was not read")
+        write_atomic(path, model_paths.rewrite_board_models(text, changes, add=add))
+        return (
+            "The board file was changed. If it is open in KiCad, reload it there before "
+            "editing, or KiCad's next save will undo this."
+        )
+
+    @dataclass
+    class _Loaded:
+        path: Path
+        board: Any | None  # the open board, when it is this one
+        text: str | None  # the file text, when working on the file
+        footprints: list[Any]  # live footprints (empty when working on the file)
+        references: list[str]  # reference of each footprint, in order
+        models: list[_Model]
+
+    def load(pcb_path: str) -> _Loaded:
+        path = _target_board(pcb_path)
+        board = _open_board_for(path)
+        if board is not None:
+            footprints, models = _live_models(board)
+            references = [str(fp.reference_field.text.value) for fp in footprints]
+            return _Loaded(path, board, None, footprints, references, models)
+        text = path.read_text(encoding="utf-8")
+        models = [
+            _Model(m.footprint, m.reference, m.index, m.path)
+            for m in model_paths.board_models(text)
+        ]
+        return _Loaded(path, None, text, [], model_paths.footprint_references(text), models)
+
+    @mcp.tool()
+    @headless_compatible
+    def pcb_remap_3d_models(
+        old_prefix: str,
+        new_prefix: str,
+        match: str = "prefix",
+        dry_run: bool = True,
+        pcb_path: str = "",
+    ) -> str:
+        """Rewrite footprint 3D model paths on a board, e.g. to move models into the project.
+
+        Every model whose path starts with ``old_prefix`` gets ``new_prefix`` instead
+        (whole path parts only; back and forward slashes count alike). With
+        ``match="suffix"`` the end of the path is replaced instead, e.g.
+        ``R_0603_1608Metric.wrl`` -> ``R_0603_1608Metric.step``. Works on the board open
+        in KiCad when it is the one asked for (save with pcb_save()), otherwise on the
+        file. Reports how many references and files change, and which model paths will
+        still not be found on this machine afterwards.
+
+        Args:
+            old_prefix: The path start (or end, with match="suffix") to replace.
+            new_prefix: What to put in its place, e.g. "${KIPRJMOD}/libs/models.3dshapes".
+            match: "prefix" (default) or "suffix".
+            dry_run: Only report what would change (default). Pass false to apply.
+            pcb_path: Board file in the project; default the project's board.
+        """
+        if match not in ("prefix", "suffix"):
+            return 'match must be "prefix" or "suffix".'
+        if not old_prefix.strip() or not new_prefix.strip():
+            return "old_prefix and new_prefix must not be empty."
+        try:
+            loaded = load(pcb_path)
+        except (OSError, ValueError) as exc:
+            return f"3D models not changed: {exc}"
+        path, board, models = loaded.path, loaded.board, loaded.models
+        changes: dict[tuple[int, int], str] = {}
+        for model in models:
+            new = model_paths.remap(model.path, old_prefix, new_prefix, match)  # type: ignore[arg-type]
+            if new is not None and new != model.path:
+                changes[(model.footprint, model.index)] = new
+        after = [changes.get((m.footprint, m.index), m.path) for m in models]
+        cli = get_config().kicad_cli
+        missing = _unresolved(after, path.parent, cli, _kicad_major(str(cli)))
+        matched_files = {m.path for m in models if (m.footprint, m.index) in changes}
+        lines = [
+            f"{where(board, path)}: {len(models)} model reference(s) "
+            f"({_roots(m.path for m in models)}).",
+            f"{old_prefix} -> {new_prefix} ({match}): {len(changes)} reference(s) in "
+            f"{len({o for o, _i in changes})} footprint(s), {len(matched_files)} model file(s).",
+        ]
+        if not changes:
+            lines.append("Nothing matched, so nothing was changed.")
+        elif dry_run:
+            lines.append("Dry run: nothing was changed. Call again with dry_run=false to apply.")
+        else:
+            try:
+                note = finish(board, path, loaded.text, loaded.footprints, changes, {})
+            except (OSError, ValueError) as exc:
+                return f"3D models not changed: {exc}"
+            lines.append(f"Changed {len(changes)} model reference(s). {note}")
+        lines.extend(_unresolved_lines(missing))
+        return "\n".join(lines)
+
+    @mcp.tool()
+    @headless_compatible
+    def pcb_set_footprint_model(
+        reference: str,
+        path: str,
+        index: int = 0,
+        pcb_path: str = "",
+    ) -> str:
+        """Set the 3D model path of one footprint on a board.
+
+        Replaces the footprint's model at ``index`` (its first model by default). If the
+        footprint has exactly ``index`` models, one is added with no offset, rotation or
+        scaling. Works on the board open in KiCad when it is the one asked for (save with
+        pcb_save()), otherwise on the file. Says whether the new path is found on this
+        machine.
+
+        Args:
+            reference: Reference designator, e.g. "U3".
+            path: New model path, e.g. "${KIPRJMOD}/libs/models.3dshapes/U3.step".
+            index: Which of the footprint's models to set (0 = first).
+            pcb_path: Board file in the project; default the project's board.
+        """
+        if not path.strip():
+            return "path must not be empty."
+        try:
+            loaded = load(pcb_path)
+        except (OSError, ValueError) as exc:
+            return f"3D model not changed: {exc}"
+        board_file, board, models = loaded.path, loaded.board, loaded.models
+        positions = [ordinal for ordinal, ref in enumerate(loaded.references) if ref == reference]
+        if not positions:
+            return f"3D model not changed: {reference} is not on {board_file.name}."
+        if len(positions) > 1:
+            return (
+                f"3D model not changed: {len(positions)} footprints on {board_file.name} "
+                f"are called {reference}; annotate the board first."
+            )
+        ordinal = positions[0]
+        own = [m for m in models if m.footprint == ordinal]
+        changes: dict[tuple[int, int], str] = {}
+        add: dict[int, str] = {}
+        if 0 <= index < len(own):
+            if own[index].path == path:
+                return f"{reference} model {index} is already {path}."
+            changes[(ordinal, index)] = path
+            action = f"replaced {own[index].path}"
+        elif index == len(own):
+            add[ordinal] = path
+            action = "added it"
+        else:
+            return (
+                f"3D model not changed: {reference} has {len(own)} model(s); index must be "
+                f"0-{len(own)}."
+            )
+        try:
+            note = finish(board, board_file, loaded.text, loaded.footprints, changes, add)
+        except (OSError, ValueError) as exc:
+            return f"3D model not changed: {exc}"
+        cli = get_config().kicad_cli
+        found = model_paths.resolve(path, board_file.parent, cli, _kicad_major(str(cli)))
+        status = f"found at {found}" if found else "NOT found on this machine"
+        return (
+            f"{reference} on {where(board, board_file)}: model {index} set to {path} "
+            f"({action}); {status}. {note}"
+        )
+
+
+__all__ = ["register"]

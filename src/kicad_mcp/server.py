@@ -682,6 +682,7 @@ def _register_profile_components(
         library,
         manufacturing,
         pcb,
+        pcb_models,
         power_integrity,
         project,
         review,
@@ -703,6 +704,7 @@ def _register_profile_components(
 
     if "pcb_read" in enabled or "pcb_write" in enabled:
         pcb.register(server)
+        pcb_models.register(server)
     if "schematic" in enabled:
         schematic.register(server)
         variants.register(server)

@@ -7,13 +7,14 @@ and listed in the project's ``sym-lib-table`` / ``fp-lib-table`` so that KiCad i
 
 from __future__ import annotations
 
-import os
+import os  # noqa: F401 - tests patch os.replace through this module
 import re
-import tempfile
 from pathlib import Path
 from typing import Literal
 
+from .files import write_atomic as _write_atomic
 from .sexpr import _extract_block, _sexpr_string
+from .sexpr import top_level_blocks as _top_level_blocks
 from .symbol_library import symbol_blocks_of
 
 LIBS_DIRNAME = "libs"
@@ -25,70 +26,6 @@ _TABLE = {
     "symbol": ("sym-lib-table", "sym_lib_table"),
     "footprint": ("fp-lib-table", "fp_lib_table"),
 }
-
-
-def _write_atomic(path: Path, text: str | bytes) -> None:
-    """Write ``text`` to ``path`` so a failure leaves the old file whole.
-
-    The text goes to a temporary file beside ``path`` first and replaces it in one step.
-    """
-    handle, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(text.encode("utf-8") if isinstance(text, str) else text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            os.chmod(temp_name, path.stat().st_mode & 0o777)
-        os.replace(temp_name, path)
-    except BaseException:
-        Path(temp_name).unlink(missing_ok=True)
-        raise
-
-
-def _top_level_blocks(text: str, where: str) -> tuple[str, list[tuple[int, int, str, str]]]:
-    """Read ``text`` as one s-expression; return its head and its direct children.
-
-    Each child is ``(start, end, head, first_atom)``. Raises ``ValueError`` naming
-    ``where`` if the text is not exactly one well-formed expression.
-    """
-    start = text.find("(")
-    if start == -1 or text[:start].strip():
-        raise ValueError(f"{where} is not an s-expression.")
-    root, length = _extract_block(text, start)
-    if not root or text[start + length :].strip():
-        raise ValueError(f"{where} is damaged: its brackets do not balance.")
-    head = re.match(r"\(\s*([^\s()\"]+)", root)
-    children: list[tuple[int, int, str, str]] = []
-    depth = 0
-    in_string = escaped = False
-    index = 0
-    while index < len(root):
-        char = root[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char == "(":
-            depth += 1
-            if depth == 2:
-                block, size = _extract_block(root, index)
-                match = re.match(r'\(\s*([^\s()"]+)\s+(?:"((?:\\.|[^"\\])*)"|([^\s()]+))?', block)
-                child_head = match.group(1) if match else ""
-                atom = (match.group(2) or match.group(3) or "") if match else ""
-                children.append((start + index, start + index + size, child_head, atom))
-                index += size
-                depth -= 1
-                continue
-        elif char == ")":
-            depth -= 1
-        index += 1
-    return (head.group(1) if head else ""), children
 
 
 def check_library_name(name: str) -> str:
