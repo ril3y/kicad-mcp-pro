@@ -175,6 +175,37 @@ async def main():
     live_fn = server._tool_manager._tools["sch_draw"].fn
     current = sys.modules["kicad_mcp.tools.schematic_add_tools"]
     assert live_fn.__globals__ is current.__dict__, "second reload left stale tools in place"
+    # One tool from every module split out of the large files must come from the
+    # module now loaded under its name (decorators unwrapped).
+    owners = {
+        "drc_list_rules": "drc_rules", "project_auto_fix_loop": "project_workflow",
+        "lib_search_components": "library_sourcing", "lib_derive_part": "library_authoring",
+        "lib_search_symbols": "library", "sch_delete_items": "schematic_edit_tools",
+        "sch_build_circuit": "schematic_circuit_tools",
+        "sch_create_sheet": "schematic_sheet_tools", "sch_trace_net": "schematic_route_tools",
+        "sch_set_sheet_size": "schematic_layout_tools",
+        "sch_list_templates": "schematic_template_tools", "pcb_get_nets": "pcb_read_tools",
+        "pcb_set_design_rules": "pcb_rules_tools", "pcb_add_track": "pcb_edit_tools",
+        "pcb_route_connection": "pcb_route_tools", "pcb_save": "pcb_board_tools",
+        "pcb_move_footprint": "pcb_placement_tools", "pcb_sync_from_schematic": "pcb_sync_tools",
+        "pcb_align_footprints": "pcb_auto_place_tools", "pcb_add_zone": "pcb_feature_tools",
+    }
+    for tool, module in owners.items():
+        fn = server._tool_manager._tools[tool].fn
+        while hasattr(fn, "__wrapped__"):
+            fn = fn.__wrapped__
+        loaded = sys.modules[f"kicad_mcp.tools.{module}"]
+        assert fn.__globals__ is loaded.__dict__, f"{tool} is not from the loaded {module}"
+    # Shared state has one owner in each generation.
+    import kicad_mcp.ipc as ipc
+    gate = sys.modules["kicad_mcp.ipc.sch_gate"]
+    facade = sys.modules["kicad_mcp.ipc.runtime_gate"]
+    assert ipc.SchematicIPCRequiredError is facade.SchematicIPCRequiredError
+    assert facade.SchematicIPCRequiredError is gate.SchematicIPCRequiredError
+    assert facade.reset_runtime_gate_cache is gate.reset_runtime_gate_cache
+    intent = sys.modules["kicad_mcp.tools.design_intent_state"]
+    spec = sys.modules["kicad_mcp.tools.project_spec"]
+    assert intent._resolver is spec.resolve_design_intent, "design-intent resolver not installed"
     print("RELOAD-OK")
 
 asyncio.run(main())
