@@ -448,32 +448,60 @@ def list_sheet_paths(client: Any, document: Any) -> list[tuple[str, str, Any]]: 
 
 
 def _target_document(client: Any, docs: list[Any]) -> Any:  # noqa: ANN401
-    """Return the open schematic document, pointed at the active sheet when one is set."""
+    """Return the open schematic document, pointed at the active sheet when one is set.
+
+    Every caller writes to the sheet this returns, so it never guesses: the document
+    KiCad reports points at whichever sheet was edited last, and falling back to it
+    could send a destructive edit (clear-all, delete) to the wrong sheet. The sheet is
+    always named outright from the hierarchy, or this raises.
+
+    The active sheet resolves as a path when it contains a "/" ("/Power/", "A/Power"):
+    exactly, never by its last part. Otherwise it is a top-level path or a sheet name,
+    and a name shared by several sheets is refused as ambiguous.
+    """
     doc = docs[0]
     active = get_active_sheet()
+    try:
+        paths = list_sheet_paths(client, doc)
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a refusal
+        logger.warning("schematic_sheet_lookup_failed", error=str(exc))
+        raise SchematicIPCRequiredError(
+            f"Could not list the schematic's sheets to find the "
+            f"{'root sheet' if not active else repr(active) + ' sheet'}, so nothing was "
+            f"changed: {exc}"
+        ) from exc
+
+    def pointed_at(sheet_path: Any) -> Any:  # noqa: ANN401
+        target = type(doc)()
+        target.CopyFrom(doc)
+        target.sheet_path.CopyFrom(sheet_path)
+        return target
+
     if not active:
-        # Name the root sheet outright: the document KiCad reports points at whichever
-        # sheet was edited last, so "no active sheet" would otherwise follow that one.
-        try:
-            paths = list_sheet_paths(client, doc)
-        except Exception as exc:  # noqa: BLE001 - an editor too old to list its sheets
-            logger.warning("schematic_root_sheet_lookup_failed", error=str(exc))
-            return doc
         for human_path, _name, sheet_path in paths:
             if human_path == "/":
-                target = type(doc)()
-                target.CopyFrom(doc)
-                target.sheet_path.CopyFrom(sheet_path)
-                return target
+                return pointed_at(sheet_path)
         logger.warning("schematic_root_sheet_not_reported")
-        return doc
+        raise SchematicIPCRequiredError(
+            "KiCad did not report the root sheet, so nothing was changed. "
+            "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."
+        )
+
     wanted = active.strip("/").casefold()
-    for human_path, name, sheet_path in list_sheet_paths(client, doc):
-        if wanted in (human_path.strip("/").casefold(), name.casefold()):
-            target = type(doc)()
-            target.CopyFrom(doc)
-            target.sheet_path.CopyFrom(sheet_path)
-            return target
+    is_path = "/" in active.strip() and wanted != ""
+    by_path = [(h, sp) for h, _n, sp in paths if h.strip("/").casefold() == wanted]
+    if by_path:
+        return pointed_at(by_path[0][1])
+    if not is_path:
+        by_name = [(h, sp) for h, n, sp in paths if n.casefold() == wanted]
+        if len(by_name) == 1:
+            return pointed_at(by_name[0][1])
+        if len(by_name) > 1:
+            choices = ", ".join(h for h, _sp in by_name)
+            raise SchematicIPCRequiredError(
+                f"Active sheet {active!r} names {len(by_name)} sheets ({choices}). "
+                "Call sch_set_active_sheet() with the full path of one of them."
+            )
     raise SchematicIPCRequiredError(
         f"Active sheet {active!r} was not found in the open schematic. "
         "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."

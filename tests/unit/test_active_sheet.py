@@ -176,3 +176,80 @@ async def test_set_field_position_tool_reports_result_and_refusals(
         server, "sch_set_field_position", {"reference": "R99", "field": "Value", "hidden": True}
     )
     assert refused.startswith("Field not changed: Symbol 'R99'")
+
+
+class _NestedClient:
+    """Root sheet with /A/Power/ and /B/Power/ (two sheets both named Power) and /A/."""
+
+    def __init__(self, *, fail: bool = False, root: bool = True) -> None:
+        self.fail = fail
+        self.root = root
+
+    def send(self, command: object, response_cls: type) -> object:
+        if self.fail:
+            raise RuntimeError("hierarchy unavailable")
+        response = SchematicHierarchyResponse()
+        top = response.top_level_sheets.add()
+        top.name = "board"
+        top.path.path_human_readable = "/" if self.root else "/board/"
+        top.path.path.add().value = "root-id"
+        for parent in ("A", "B"):
+            sheet = top.children.add()
+            sheet.name = parent
+            sheet.path.path_human_readable = f"/{parent}/"
+            sheet.path.path.add().value = "root-id"
+            sheet.path.path.add().value = f"{parent}-id"
+            power = sheet.children.add()
+            power.name = "Power"
+            power.path.path_human_readable = f"/{parent}/Power/"
+            power.path.path.add().value = "root-id"
+            power.path.path.add().value = f"{parent}-id"
+            power.path.path.add().value = f"{parent}-power-id"
+        return response
+
+
+def _child_document() -> DocumentSpecifier:
+    doc = _document()
+    doc.sheet_path.path.add().value = "A-id"
+    return doc
+
+
+@pytest.mark.parametrize(
+    "client",
+    [_NestedClient(fail=True), _NestedClient(root=False)],
+    ids=["hierarchy-fails", "no-root-reported"],
+)
+def test_root_target_refuses_when_root_cannot_be_verified(client: object) -> None:
+    # The editor's document points at the sheet edited last; never fall back to it.
+    with pytest.raises(SchematicIPCRequiredError, match="root sheet"):
+        runtime_gate._target_document(client, [_child_document()])
+
+
+def test_child_target_refuses_when_hierarchy_fails() -> None:
+    runtime_gate.set_active_sheet("A")
+    with pytest.raises(SchematicIPCRequiredError):
+        runtime_gate._target_document(_NestedClient(fail=True), [_child_document()])
+
+
+def test_path_resolves_exactly_and_not_by_leaf_name() -> None:
+    runtime_gate.set_active_sheet("/Power/")
+    with pytest.raises(SchematicIPCRequiredError, match="was not found"):
+        runtime_gate._target_document(_NestedClient(), [_document()])
+    runtime_gate.set_active_sheet("/B/Power/")
+    target = runtime_gate._target_document(_NestedClient(), [_document()])
+    assert [p.value for p in target.sheet_path.path] == ["root-id", "B-id", "B-power-id"]
+    runtime_gate.set_active_sheet("A/Power")
+    target = runtime_gate._target_document(_NestedClient(), [_document()])
+    assert [p.value for p in target.sheet_path.path] == ["root-id", "A-id", "A-power-id"]
+
+
+def test_short_name_shared_by_two_sheets_is_ambiguous() -> None:
+    runtime_gate.set_active_sheet("power")
+    with pytest.raises(SchematicIPCRequiredError, match="/A/Power/.*/B/Power/"):
+        runtime_gate._target_document(_NestedClient(), [_document()])
+
+
+def test_unique_short_name_still_selects_nested_sheet() -> None:
+    runtime_gate.set_active_sheet("b")
+    target = runtime_gate._target_document(_NestedClient(), [_document()])
+    assert [p.value for p in target.sheet_path.path] == ["root-id", "B-id"]

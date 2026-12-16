@@ -63,6 +63,7 @@ from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
 )
 from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
     PlaceSymbolFromLibrary,
+    SchematicHierarchyResponse,
 )
 from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
     GlobalLabel,
@@ -133,7 +134,19 @@ class FakeClient:
         queue = self._responses.get(type(command))
         if queue:
             return queue.pop(0)
+        if response_cls is SchematicHierarchyResponse:
+            # Real KiCad always reports the root sheet; writes refuse without it.
+            return _root_hierarchy()
         return response_cls()
+
+
+def _root_hierarchy() -> SchematicHierarchyResponse:
+    response = SchematicHierarchyResponse()
+    root = response.top_level_sheets.add()
+    root.name = "root"
+    root.path.path_human_readable = "/"
+    root.path.path.add().value = "root-id"
+    return response
 
 
 def _version_response(full_version: str) -> GetVersionResponse:
@@ -620,7 +633,8 @@ def test_open_schematic_for_ipc_returns_schematic() -> None:
     client = FakeClient(responses_by_cmd={GetOpenDocuments: [_docs_response(["a.kicad_sch"])]})
     result = runtime_gate._open_schematic_for_ipc(kicad_factory=lambda: client)
     assert isinstance(result, Schematic)
-    assert result.document.board_filename == "a.kicad_sch"
+    # Writes are always pointed at a named sheet: the root when none is active.
+    assert [p.value for p in result.document.sheet_path.path] == ["root-id"]
 
 
 def test_open_schematic_for_ipc_default_factory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -633,6 +647,8 @@ def test_open_schematic_for_ipc_default_factory(monkeypatch: pytest.MonkeyPatch)
             constructed.append(self)
 
         def send(self, command, response_cls):  # type: ignore[no-untyped-def]  # noqa: ANN201
+            if response_cls is SchematicHierarchyResponse:
+                return _root_hierarchy()
             return _docs_response(["a.kicad_sch"])
 
     monkeypatch.setattr("kicad_mcp.ipc._master_client.MasterKiCadClient", _SpyClient)
