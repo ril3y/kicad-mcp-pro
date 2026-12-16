@@ -83,8 +83,14 @@ def _pcb_sources() -> dict[str, str]:
 
 
 def _is_tool(node: ast.AST) -> bool:
+    """A function decorated with ``@mcp.tool(...)``."""
     return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-        "tool" in ast.unparse(decorator) for decorator in node.decorator_list
+        isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and decorator.func.attr == "tool"
+        and isinstance(decorator.func.value, ast.Name)
+        and decorator.func.value.id == "mcp"
+        for decorator in node.decorator_list
     )
 
 

@@ -50,6 +50,12 @@ from .project_spec import (
 from .project_spec import (
     load_design_intent as load_design_intent,
 )
+from .project_workflow import (  # re-exports: these lived in tools.project before
+    AutoFixAction as AutoFixAction,
+)
+from .project_workflow import AutoFixLoopPayload as AutoFixLoopPayload
+from .project_workflow import DesignReportPayload as DesignReportPayload
+from .project_workflow import ProjectNextActionPayload as ProjectNextActionPayload
 from .project_workflow import _next_action_payload as _next_action_payload  # re-export
 from .router import TOOL_CATEGORIES, available_profiles
 

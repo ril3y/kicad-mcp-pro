@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from kicad_mcp.server import build_server
 from tests.conftest import call_tool_text
+
+
+def _fake_open_sheet(monkeypatch: pytest.MonkeyPatch, path: str) -> list[int]:
+    """Answer sch_draw's 'which sheet' question without KiCad; return a call counter."""
+    calls: list[int] = []
+
+    def reader() -> SimpleNamespace:
+        calls.append(1)
+        return SimpleNamespace(
+            document=SimpleNamespace(sheet_path=SimpleNamespace(path_human_readable=path))
+        )
+
+    # sch_draw imports the reader from runtime_gate when it runs.
+    monkeypatch.setattr("kicad_mcp.ipc.runtime_gate._open_schematic_for_ipc", reader)
+    return calls
 
 
 @pytest.mark.anyio
@@ -29,6 +45,7 @@ async def test_sch_draw_places_everything_and_numbers_power_symbols(
         "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", fake_place
     )
     monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", fake_create)
+    sheet_reads = _fake_open_sheet(monkeypatch, "/Drawn/")
     server = build_server("full")
 
     result = await call_tool_text(
@@ -56,6 +73,7 @@ async def test_sch_draw_places_everything_and_numbers_power_symbols(
     assert placed[0]["y_mm"] == pytest.approx(119.38)  # snapped to the 1.27 mm grid
     assert [item["reference"] for item in placed[1:]] == ["#PWR020", "#FLG021"]
     assert len(created) == 5
+    assert "on sheet /Drawn/, over IPC" in result and sheet_reads == [1]
 
 
 @pytest.mark.anyio
@@ -186,9 +204,11 @@ async def test_sch_draw_passes_on_a_verification_warning(
         "kicad_mcp.tools.schematic_add_tools.route_schematic_create",
         lambda items: "Added 1 schematic item(s) via IPC, but post-write verification failed: x",
     )
+    sheet_reads = _fake_open_sheet(monkeypatch, "/Power/")
     server = build_server("full")
     result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
     assert "post-write verification failed" in result
+    assert "on sheet /Power/, over IPC" in result and sheet_reads == [1]
 
 
 @pytest.mark.anyio
