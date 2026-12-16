@@ -15,7 +15,13 @@ async def test_dfm_profile_load_run_and_cost(
     mock_board,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mock_board.get_enabled_layers.return_value = [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu]
+    # Edge_Cuts and the other non-copper layers must not count as copper.
+    mock_board.get_enabled_layers.return_value = [
+        BoardLayer.BL_F_Cu,
+        BoardLayer.BL_B_Cu,
+        BoardLayer.BL_Edge_Cuts,
+        BoardLayer.BL_F_SilkS,
+    ]
     mock_board.get_tracks.return_value = [SimpleNamespace(width=200_000)]
     mock_board.get_vias.return_value = [SimpleNamespace(drill_diameter=300_000, diameter=600_000)]
     (sample_project / "demo.kicad_pcb").write_text(
@@ -69,6 +75,7 @@ async def test_dfm_profile_load_run_and_cost(
     assert "Manufacturing cost estimate:" in cost
     assert "Board size: 50.00 x 40.00 mm" in cost
     assert "Quantity: 10" in cost
+    assert "- Copper layers: 2" in cost
 
 
 @pytest.mark.anyio

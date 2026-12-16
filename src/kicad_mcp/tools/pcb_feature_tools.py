@@ -30,7 +30,7 @@ from ..models.pcb import (
     AddZoneInput,
     KeepoutZoneInput,
 )
-from ..utils.layers import resolve_layer, resolve_layer_name
+from ..utils.layers import is_copper_layer, resolve_layer, resolve_layer_name
 from ..utils.placement import (
     BGABall,
     ForceDirectedConfig,
@@ -187,7 +187,17 @@ def register(mcp: FastMCP) -> None:
         rules: list[str] | None = None,
         name: str = "MCP_Keepout",
     ) -> str:
-        """Add a rectangular PCB keepout / rule area to the active board."""
+        """Add a rectangular keepout (rule area) on every enabled copper layer.
+
+        Args:
+            x_mm: Centre of the rectangle, X in mm.
+            y_mm: Centre of the rectangle, Y in mm.
+            w_mm: Width in mm.
+            h_mm: Height in mm.
+            rules: Any of no_tracks, no_vias, no_copper, no_pads, no_footprints
+                (default: no_tracks, no_vias, no_copper).
+            name: Name of the rule area.
+        """
         payload = KeepoutZoneInput(
             x_mm=x_mm,
             y_mm=y_mm,
@@ -200,9 +210,7 @@ def register(mcp: FastMCP) -> None:
         zone.type = ZoneType.ZT_RULE_AREA
         zone.name = payload.name
         board = get_board()
-        copper_layers = [
-            layer for layer in board.get_enabled_layers() if "_Cu" in BoardLayer.Name(layer)
-        ]
+        copper_layers = [layer for layer in board.get_enabled_layers() if is_copper_layer(layer)]
         zone.layers = copper_layers or [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu]
         zone.outline = _rectangle_polygon(
             payload.x_mm,
@@ -218,7 +226,9 @@ def register(mcp: FastMCP) -> None:
         with board_transaction() as current_board:
             current_board.create_items([zone])
         return (
-            f"Added keepout zone '{payload.name}' on {len(zone.layers)} copper layer(s) "
+            f"Added keepout zone '{payload.name}' centred at ({payload.x_mm}, {payload.y_mm}) "
+            f"mm, {payload.w_mm} x {payload.h_mm} mm, on "
+            f"{', '.join(BoardLayer.Name(layer).removeprefix('BL_') for layer in zone.layers)} "
             f"with rules: {', '.join(payload.rules)}. {_PERSISTENCE_HINT}"
         )
 

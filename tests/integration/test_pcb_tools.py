@@ -1563,7 +1563,15 @@ async def test_pcb_design_blocks_and_inner_layer_graphics_success(
 
 @pytest.mark.anyio
 async def test_pcb_set_keepout_zone_creates_rule_area(mock_board) -> None:
-    mock_board.get_enabled_layers.return_value = [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu]
+    # A real board enables non-copper layers too; Edge_Cuts contains "_Cu" but is not copper.
+    mock_board.get_enabled_layers.return_value = [
+        BoardLayer.BL_F_Cu,
+        BoardLayer.BL_In1_Cu,
+        BoardLayer.BL_B_Cu,
+        BoardLayer.BL_Edge_Cuts,
+        BoardLayer.BL_F_SilkS,
+        BoardLayer.BL_B_Mask,
+    ]
     server = build_server("pcb")
 
     result = await call_tool_text(
@@ -1578,7 +1586,15 @@ async def test_pcb_set_keepout_zone_creates_rule_area(mock_board) -> None:
     assert zone.proto.rule_area_settings.keepout_tracks is True
     assert zone.proto.rule_area_settings.keepout_vias is True
     assert zone.proto.rule_area_settings.keepout_copper is True
-    assert len(zone.layers) == 2
+    assert list(zone.layers) == [BoardLayer.BL_F_Cu, BoardLayer.BL_In1_Cu, BoardLayer.BL_B_Cu]
+    assert "centred at (25.0, 30.0) mm, 10.0 x 5.0 mm, on F_Cu, In1_Cu, B_Cu" in result
+    box = zone.outline.bounding_box()
+    assert (box.pos.x, box.pos.y, box.size.x, box.size.y) == (
+        20_000_000,
+        27_500_000,
+        10_000_000,
+        5_000_000,
+    )  # x_mm/y_mm is the centre
 
 
 @pytest.mark.anyio

@@ -10,10 +10,10 @@ from typing import Any, Protocol, cast
 
 import structlog
 from kipy.board_types import Track, Via
-from kipy.proto.board.board_types_pb2 import BoardLayer
 from mcp.server.fastmcp import FastMCP
 
 from ..connection import KiCadConnectionError, get_board
+from ..utils.layers import is_copper_layer
 from ..utils.sexpr import _extract_block
 from ..utils.units import nm_to_mm
 from .export_support import _ensure_output_dir, _get_pcb_file, _run_cli_variants
@@ -105,9 +105,7 @@ def _board_metrics() -> dict[str, float | int | None]:
         }
 
     board_metrics = cast(_BoardMetricsLike, board)
-    layers = [
-        layer for layer in board_metrics.get_enabled_layers() if "_Cu" in BoardLayer.Name(layer)
-    ]
+    layers = [layer for layer in board_metrics.get_enabled_layers() if is_copper_layer(layer)]
     tracks = board_metrics.get_tracks()
     vias = board_metrics.get_vias()
     return {

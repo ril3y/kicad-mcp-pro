@@ -98,3 +98,11 @@ def resolve_layer(layer_name: str) -> BoardLayer.ValueType:
     """Resolve a canonical layer name to a KiCad board layer enum value."""
     canonical = resolve_layer_name(layer_name)
     return cast(BoardLayer.ValueType, getattr(BoardLayer, _LAYER_ATTRS[canonical]))
+
+
+def is_copper_layer(layer: int) -> bool:
+    """True for F_Cu, B_Cu and the inner copper layers; Edge_Cuts is not copper."""
+    try:
+        return str(BoardLayer.Name(layer)).endswith("_Cu")
+    except ValueError:  # a layer number this kipy does not know
+        return False
