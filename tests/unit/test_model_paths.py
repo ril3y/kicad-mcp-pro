@@ -272,3 +272,119 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
     assert (model.filename, model.scale.x_nm, model.opacity) == ("${KIPRJMOD}/j.step", 1.0, 1.0)
     # The file on disk is left alone when the board is open in KiCad.
     assert (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8") == file_before
+
+
+def _library(folder: Path, *files: str) -> Path:
+    for name in files:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("step")
+    return folder
+
+
+@pytest.fixture
+def installs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """KiCad 11 configured, with a KiCad 10 install and its library checkout beside it."""
+    monkeypatch.setattr(model_paths, "_platform_candidates", lambda: [])
+    monkeypatch.delenv(model_paths.LIBRARY_DIRS_ENV, raising=False)
+    model_paths._model_libraries.cache_clear()
+    apps = tmp_path / "Applications"
+    cli = apps / "KiCad-11" / "KiCad.app" / "Contents" / "MacOS" / "kicad-cli"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("")
+    bundled = _library(
+        apps / "KiCad-11" / "KiCad.app" / "Contents" / "SharedSupport" / "3dmodels",
+        "Resistor_SMD.3dshapes/R_0603_1608Metric.step",
+    )
+    checkout = _library(
+        apps / "KiCad" / "libraries" / "kicad-packages3D",
+        "Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+        "Resistor_SMD.3dshapes/R_0603_1608Metric.step",
+    )
+    (apps / "Other" / "x.3dshapes").mkdir(parents=True)  # not a KiCad folder: not searched
+    (apps / "KiCad" / "3dmodels").mkdir()  # no .3dshapes inside: not a library
+    return {"cli": cli, "bundled": bundled, "checkout": checkout, "root": tmp_path}
+
+
+def test_model_libraries_include_kicad_installs_beside_the_configured_one(
+    installs: dict[str, Path],
+) -> None:
+    assert model_paths.model_libraries(installs["cli"]) == (
+        installs["bundled"],
+        installs["checkout"],
+    )
+
+
+def test_model_libraries_put_listed_folders_first(
+    installs: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = _library(installs["root"] / "mine", "Mine.3dshapes/a.step")
+    monkeypatch.setenv(model_paths.LIBRARY_DIRS_ENV, str(extra))
+    assert model_paths.model_libraries(installs["cli"])[0] == extra
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step", "checkout"),
+        (r"${KICAD10_3DMODEL_DIR}\Resistor_SMD.3dshapes\R_0603_1608Metric.step", "bundled"),
+        ("${KISYS3DMOD}/Package_TO_SOT_SMD.3dshapes/SOT-23.step", "checkout"),
+        ("${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-223.step", None),
+        ("${KIPRJMOD}/Package_TO_SOT_SMD.3dshapes/SOT-23.step", None),  # not a library path
+    ],
+)
+def test_find_in_libraries_accepts_any_version_variable(
+    installs: dict[str, Path], path: str, expected: str | None
+) -> None:
+    found = model_paths.find_in_libraries(path, model_paths.model_libraries(installs["cli"]))
+    assert (found[0] if found else None) == (installs[expected] if expected else None)
+
+
+def test_report_names_the_folder_and_suggests_a_remap_when_it_is_already_set(
+    installs: dict[str, Path],
+) -> None:
+    from collections import Counter
+
+    from kicad_mcp.tools import pcb_models
+
+    resistor = "${KICAD9_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step"
+    missing = Counter({resistor: 3, "${KIPRJMOD}/libs/gone.step": 1})
+    defined = {"KICAD11_3DMODEL_DIR": str(installs["bundled"])}
+    text = "\n".join(
+        pcb_models._unresolved_lines(
+            missing, pcb_models._located(missing, installs["cli"]), defined
+        )
+    )
+
+    assert "not where KiCad looks: 1 model file(s), 3 reference(s)" in text
+    assert f"KICAD9_3DMODEL_DIR = {installs['bundled']}  (1 file(s), 3 reference(s))" in text
+    assert 'old_prefix="${KICAD9_3DMODEL_DIR}", new_prefix="${KICAD11_3DMODEL_DIR}"' in text
+    assert "Still not found on this machine: 1 model file(s), 1 reference(s)" in text
+    assert "${KIPRJMOD}/libs/gone.step  (1)" in text
+
+    # SOT-23 is only in the other folder: a remap to KICAD11 would miss it, so none
+    # is suggested.
+    missing["${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"] = 2
+    split = "\n".join(
+        pcb_models._unresolved_lines(
+            missing, pcb_models._located(missing, installs["cli"]), defined
+        )
+    )
+    assert "(2 file(s), 5 reference(s); 1 other folder(s) also used)" in split
+    assert "pcb_remap_3d_models(" not in split
+
+
+def test_report_asks_for_the_setting_when_no_variable_points_at_the_folder(
+    installs: dict[str, Path],
+) -> None:
+    from collections import Counter
+
+    from kicad_mcp.tools import pcb_models
+
+    missing = Counter({"${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step": 4})
+    text = "\n".join(
+        pcb_models._unresolved_lines(missing, pcb_models._located(missing, installs["cli"]), {})
+    )
+    assert f"KICAD9_3DMODEL_DIR = {installs['checkout']}  (1 file(s), 4 reference(s))" in text
+    assert "Preferences > Configure Paths" in text
+    assert "pcb_remap_3d_models(" not in text
+    assert "Still not found" not in text

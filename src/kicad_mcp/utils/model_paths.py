@@ -10,8 +10,10 @@ say whether a path points at a file on this machine, and rewrite the entries in 
 from __future__ import annotations
 
 import os
+import platform
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -116,6 +118,125 @@ def resolve(
     if not candidate.is_absolute():
         candidate = board_dir / candidate
     return candidate if candidate.is_file() else None
+
+
+LIBRARY_DIRS_ENV = "KICAD_MCP_3DMODEL_DIRS"
+"""Extra KiCad 3D model library folders to search, separated by ``os.pathsep``."""
+
+# A path into KiCad's own model library, under any version's variable.
+_LIBRARY_PATH = re.compile(r"^\$\{(KICAD\d*_3DMODEL_DIR|KISYS3DMOD)\}/(.+)$")
+
+
+def _is_model_library(folder: Path) -> bool:
+    """A folder laid out like KiCad's model library: it holds ``*.3dshapes`` folders."""
+    try:
+        return folder.is_dir() and any(child.is_dir() for child in folder.glob("*.3dshapes"))
+    except OSError:
+        return False
+
+
+def _install_roots(kicad_cli: Path) -> list[Path]:
+    """The KiCad install ``kicad_cli`` belongs to, then KiCad installs beside it."""
+    app = next((parent for parent in kicad_cli.parents if parent.suffix == ".app"), None)
+    install = app.parent if app is not None else kicad_cli.parent.parent
+    roots = [install]
+    try:
+        roots += sorted(
+            (
+                sibling
+                for sibling in install.parent.iterdir()
+                if sibling.is_dir()
+                and sibling != install
+                and sibling.name.casefold().startswith("kicad")
+            ),
+            reverse=True,  # newer versions sort later by name; try them first
+        )
+    except OSError:
+        pass
+    return roots
+
+
+def _library_candidates(root: Path) -> list[Path]:
+    candidates = [
+        root / "libraries" / "kicad-packages3D",  # macOS download with the libraries
+        root / "kicad-packages3D",
+        root / "3dmodels",
+        root / "share" / "kicad" / "3dmodels",  # Linux, Windows install prefix
+    ]
+    try:
+        candidates += [
+            app / "Contents" / "SharedSupport" / "3dmodels" for app in sorted(root.glob("*.app"))
+        ]
+    except OSError:
+        pass
+    return candidates
+
+
+def _platform_candidates() -> list[Path]:
+    system = platform.system()
+    if system == "Darwin":
+        roots = sorted(Path("/Applications").glob("KiCad*"), reverse=True)
+        return [c for root in roots for c in _library_candidates(root)]
+    if system == "Windows":
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        versions = sorted((program_files / "KiCad").glob("*"), reverse=True)
+        return [v / "share" / "kicad" / "3dmodels" for v in versions]
+    return [
+        Path("/usr/share/kicad/3dmodels"),
+        Path("/usr/local/share/kicad/3dmodels"),
+        Path("/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels"),
+    ]
+
+
+@lru_cache(maxsize=8)
+def _model_libraries(kicad_cli: str, extra: str) -> tuple[Path, ...]:
+    candidates = [Path(entry).expanduser() for entry in extra.split(os.pathsep) if entry]
+    for root in _install_roots(Path(kicad_cli)):
+        candidates += _library_candidates(root)
+    candidates += _platform_candidates()
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            key = candidate.resolve()
+        except OSError:
+            continue
+        if key not in seen and _is_model_library(candidate):
+            seen.add(key)
+            found.append(candidate)
+    return tuple(found)
+
+
+def model_libraries(kicad_cli: Path) -> tuple[Path, ...]:
+    """KiCad 3D model library folders on this machine, most relevant first.
+
+    The folders in ``KICAD_MCP_3DMODEL_DIRS``, then the libraries of the KiCad that
+    ``kicad_cli`` belongs to and of KiCad installs beside it (a ``kicad-packages3D``
+    checkout, an app's bundled ``3dmodels``), then the platform's usual places.
+    """
+    return _model_libraries(str(kicad_cli), os.environ.get(LIBRARY_DIRS_ENV, ""))
+
+
+def library_variable(path: str) -> str | None:
+    """The KiCad model library variable ``path`` starts with, e.g. KICAD9_3DMODEL_DIR."""
+    found = _LIBRARY_PATH.match(_slashes(path))
+    return found.group(1) if found else None
+
+
+def find_in_libraries(path: str, libraries: tuple[Path, ...]) -> tuple[Path, Path] | None:
+    """Where a KiCad library model path's file is in ``libraries``: (library, file).
+
+    The model libraries keep one folder layout across KiCad versions, so a
+    ``${KICAD9_3DMODEL_DIR}`` path is looked for in every library found.
+    """
+    found = _LIBRARY_PATH.match(_slashes(path))
+    if not found:
+        return None
+    for library in libraries:
+        candidate = library / found.group(2)
+        if candidate.is_file():
+            return library, candidate
+    return None
 
 
 @dataclass(frozen=True)

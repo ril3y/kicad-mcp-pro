@@ -125,23 +125,90 @@ def _unresolved(paths: Iterable[str], board_dir: Path, cli: Path, major: int) ->
     )
 
 
-def _unresolved_lines(missing: Counter[str]) -> list[str]:
+def _located(missing: Counter[str], cli: Path) -> dict[str, tuple[Path, Path]]:
+    """The unresolved paths that are in a KiCad model library on this machine."""
+    libraries = model_paths.model_libraries(cli)
+    located = {}
+    for path in missing:
+        found = model_paths.find_in_libraries(path, libraries)
+        if found is not None:
+            located[path] = found
+    return located
+
+
+def _set_variable_for(library: Path, defined: dict[str, str]) -> str | None:
+    """A model library variable that is already set to ``library``, if any."""
+    for name, value in sorted(defined.items(), reverse=True):
+        if model_paths.library_variable(f"${{{name}}}/x") is None:
+            continue
+        try:
+            if Path(value).resolve() == library.resolve():
+                return name
+        except OSError:
+            continue
+    return None
+
+
+def _unresolved_lines(
+    missing: Counter[str],
+    located: dict[str, tuple[Path, Path]] | None = None,
+    defined: dict[str, str] | None = None,
+) -> list[str]:
     if not missing:
         return ["Every model path now points at a file on this machine."]
-    lines = [
-        f"Still not found on this machine: {len(missing)} model file(s), "
-        f"{sum(missing.values())} reference(s):"
-    ]
-    for path, count in sorted(missing.items())[:_LIST_LIMIT]:
+    located = located or {}
+    lines: list[str] = []
+    if located:
+        # variable -> library -> [files, references]
+        found: dict[str, Counter[Path]] = {}
+        refs: Counter[str] = Counter()
+        for path, (library, _file) in located.items():
+            variable = model_paths.library_variable(path) or "?"
+            found.setdefault(variable, Counter())[library] += 1
+            refs[variable] += missing[path]
+        lines.append(
+            f"On this machine, but not where KiCad looks: {len(located)} model file(s), "
+            f"{sum(missing[path] for path in located)} reference(s). KiCad shows them once "
+            "these are set in Preferences > Configure Paths (or remap the paths to a "
+            "variable that is set):"
+        )
+        remaps: list[tuple[str, str]] = []
+        for variable in sorted(found):
+            library, _files = found[variable].most_common(1)[0]
+            others = len(found[variable]) - 1
+            more = f"; {others} other folder(s) also used" if others else ""
+            lines.append(
+                f"  {variable} = {library}  ({sum(found[variable].values())} file(s), "
+                f"{refs[variable]} reference(s){more})"
+            )
+            # Only when every file is in that one folder would the remap find them all.
+            already = None if others else _set_variable_for(library, defined or {})
+            if already and already != variable:
+                remaps.append((variable, already))
+        for variable, already in remaps:
+            lines.append(
+                f"  That folder is already ${{{already}}}, so no setting is needed: "
+                f'pcb_remap_3d_models(old_prefix="${{{variable}}}", '
+                f'new_prefix="${{{already}}}") points the board at it.'
+            )
+    absent = Counter({path: count for path, count in missing.items() if path not in located})
+    if not absent:
+        return lines
+    lines.append(
+        f"Still not found on this machine: {len(absent)} model file(s), "
+        f"{sum(absent.values())} reference(s):"
+    )
+    for path, count in sorted(absent.items())[:_LIST_LIMIT]:
         lines.append(f"  {path}  ({count})")
-    if len(missing) > _LIST_LIMIT:
-        lines.append(f"  ... and {len(missing) - _LIST_LIMIT} more")
-    variables = sorted({name for path in missing for name in re.findall(r"\$\{([^}]+)\}", path)})
+    if len(absent) > _LIST_LIMIT:
+        lines.append(f"  ... and {len(absent) - _LIST_LIMIT} more")
+    variables = sorted({name for path in absent for name in re.findall(r"\$\{([^}]+)\}", path)})
     if variables:
         lines.append(
             "Path variables used by those: "
             + ", ".join(variables)
-            + ". Define any that are missing in KiCad's Preferences > Configure Paths."
+            + ". Define any that are missing in KiCad's Preferences > Configure Paths, or "
+            f"list extra model library folders in {model_paths.LIBRARY_DIRS_ENV}."
         )
     return lines
 
@@ -266,7 +333,8 @@ def register(mcp: FastMCP) -> None:
             except (OSError, ValueError) as exc:
                 return f"3D models not changed: {exc}"
             lines.append(f"Changed {len(changes)} model reference(s). {note}")
-        lines.extend(_unresolved_lines(missing))
+        defined = model_paths.variables(path.parent, cli, _kicad_major(str(cli)))
+        lines.extend(_unresolved_lines(missing, _located(missing, cli), defined))
         return "\n".join(lines)
 
     @mcp.tool()
@@ -329,7 +397,16 @@ def register(mcp: FastMCP) -> None:
             return f"3D model not changed: {exc}"
         cli = get_config().kicad_cli
         found = model_paths.resolve(path, board_file.parent, cli, _kicad_major(str(cli)))
-        status = f"found at {found}" if found else "NOT found on this machine"
+        if found:
+            status = f"found at {found}"
+        elif located := model_paths.find_in_libraries(path, model_paths.model_libraries(cli)):
+            status = (
+                f"the file is at {located[1]}, but KiCad will not show it until "
+                f"{model_paths.library_variable(path)} is set to {located[0]} in Preferences "
+                "> Configure Paths"
+            )
+        else:
+            status = "NOT found on this machine"
         return (
             f"{reference} on {where(board, board_file)}: model {index} set to {path} "
             f"({action}); {status}. {note}"
