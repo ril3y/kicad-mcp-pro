@@ -166,7 +166,10 @@ def _docs_response(filenames: list[str]) -> GetOpenDocumentsResponse:
 
 
 def _ok_create_response() -> CreateItemsResponse:
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
     response = CreateItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK
     result = ItemCreationResult()
     result.status.code = ItemStatusCode.ISC_OK
     any_item = MasterAny()
@@ -915,6 +918,26 @@ def test_route_place_symbol_unconfirmed_update_names_the_placed_symbol() -> None
     message = str(caught.value)
     assert "R1" in message and "KIID-abc-123" in message
     assert "do not place it again" in message
+
+
+def test_route_place_symbol_update_that_never_answers_names_the_placed_symbol() -> None:
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacedButNotUpdatedError
+
+    client = _open_place_client(_place_response("KIID-abc-123", reference="R1"))
+    client._raise_on = UpdateItems
+    client._raise_with = TimeoutError("no reply")
+    with pytest.raises(SymbolPlacedButNotUpdatedError, match="unconfirmed") as caught:
+        route_schematic_place_symbol(
+            library="Device",
+            symbol_name="R",
+            x_mm=0.0,
+            y_mm=0.0,
+            reference="R1",
+            footprint="Resistor_SMD:R_0603_1608Metric",
+            kicad_factory=lambda: client,
+        )
+    assert caught.value.placed_id == "KIID-abc-123"
+    assert "no reply" in str(caught.value)
 
 
 def test_route_place_symbol_empty_response_raises() -> None:

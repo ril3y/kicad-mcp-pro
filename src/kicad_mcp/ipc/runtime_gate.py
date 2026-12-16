@@ -1064,17 +1064,13 @@ def route_schematic_place_symbol(
         packed = MasterAny()
         packed.Pack(placed)
         update.items.append(packed)
-        update_response = client.send(update, UpdateItemsResponse)
-        results = list(update_response.updated_items)
-        problem = ""
-        if update_response.status != ItemRequestStatus.IRS_OK or len(results) != 1:
-            problem = (
-                f"KiCad did not confirm it (request status "
-                f"{ItemRequestStatus.Name(update_response.status)}, "
-                f"{len(results)} item result(s))"
-            )
-        elif results[0].status.code != ItemStatusCode.ISC_OK:
-            problem = f"KiCad rejected it: {results[0].status.error_message}"
+        try:
+            update_response = client.send(update, UpdateItemsResponse)
+        except Exception as exc:  # noqa: BLE001 - the symbol is placed whatever happened here
+            update_response = None
+            problem = f"the request got no usable answer, so it is unconfirmed ({exc})"
+        if update_response is not None:
+            problem = _update_problem(update_response, ItemRequestStatus, ItemStatusCode)
         if problem:
             wanted = ", ".join(
                 part
@@ -1088,7 +1084,7 @@ def route_schematic_place_symbol(
             placed_ref = placed.reference_field.text.text or reference or "(auto-ref)"
             raise SymbolPlacedButNotUpdatedError(
                 f"Placed {library}:{symbol_name} as {placed_ref} (KIID={placed.id.value}), "
-                f"but setting its {wanted} did not take effect: {problem}. The symbol is on "
+                f"but setting its {wanted} is not confirmed: {problem}. The symbol is on "
                 "the sheet; do not place it again. Fix its fields with "
                 "sch_update_properties or in eeschema.",
                 placed_id=placed.id.value,
@@ -1114,6 +1110,19 @@ def route_schematic_place_symbol(
         f"KIID={placed_id}. "
         f"{SCH_IPC_PERSISTENCE_HINT}"
     )
+
+
+def _update_problem(response: Any, request_status: Any, item_status: Any) -> str:  # noqa: ANN401
+    """Why a one-item UpdateItems reply is not a confirmation ("" when it is)."""
+    results = list(response.updated_items)
+    if response.status != request_status.IRS_OK or len(results) != 1:
+        return (
+            f"KiCad did not confirm it (request status "
+            f"{request_status.Name(response.status)}, {len(results)} item result(s))"
+        )
+    if results[0].status.code != item_status.ISC_OK:
+        return f"KiCad rejected it: {results[0].status.error_message}"
+    return ""
 
 
 def _verify_created_items(schematic: Any, results: list[Any]) -> None:  # noqa: ANN401

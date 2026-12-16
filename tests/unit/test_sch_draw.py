@@ -140,9 +140,11 @@ async def test_sch_draw_reports_exactly_what_was_placed_when_it_stops(
 ) -> None:
     placed, created = _recording(monkeypatch)
 
+    from kicad_mcp.ipc._master_client import ApiError
+
     def place_then_fail(**kwargs: Any) -> str:  # noqa: ANN401
         if kwargs["reference"] == "R2":
-            raise RuntimeError("Symbol not found")
+            raise ApiError("Symbol not found")
         placed.append(kwargs)
         return f"Placed. KIID=id-{kwargs['reference']}. hint"
 
@@ -161,7 +163,8 @@ async def test_sch_draw_reports_exactly_what_was_placed_when_it_stops(
     )
     assert "could not place Device:R as R2" in result
     assert "Already placed: R1 (id-R1)" in result
-    assert "do not run the whole batch again" in result
+    assert "Do not run the whole batch again" in result
+    assert "may or may not" not in result
     assert created == []
 
 
@@ -177,3 +180,88 @@ async def test_sch_draw_passes_on_a_verification_warning(
     server = build_server("full")
     result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
     assert "post-write verification failed" in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_lists_what_kicad_created_when_it_refuses_part_of_a_batch(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
+
+    _recording(monkeypatch)
+
+    def partly(items: list[Any]) -> str:
+        raise SchematicCreateIncompleteError(
+            "KiCad confirmed 1 of 2 schematic item(s)",
+            created_ids=["w-1"],
+            failures=["item 2 (LocalLabel): ISC_INVALID_DATA bad"],
+            requested=2,
+        )
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", partly)
+    server = build_server("full")
+    result = await call_tool_text(
+        server,
+        "sch_draw",
+        {"wires": [[0, 0, 2.54, 0]], "labels": [{"name": "A", "x": 0, "y": 0}]},
+    )
+    assert "KiCad created 1 of 2" in result
+    assert "w-1" in result
+    assert "item 2 (LocalLabel)" in result
+    assert "No wires" not in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_says_the_outcome_is_unknown_when_kicad_stops_answering(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _recording(monkeypatch)
+
+    def silent(items: list[Any]) -> str:
+        raise TimeoutError("no reply from KiCad")
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", silent)
+    server = build_server("full")
+    result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
+    assert "may or may not" in result
+    assert "check the sheet" in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_says_nothing_was_sent_when_the_gate_is_closed(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.ipc.runtime_gate import SchematicIPCRequiredError
+
+    _recording(monkeypatch)
+
+    def closed(items: list[Any]) -> str:
+        raise SchematicIPCRequiredError("eeschema is not open")
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", closed)
+    server = build_server("full")
+    result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
+    assert "No wires, junctions, labels or no-connects were drawn" in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_counts_a_symbol_placed_without_its_fields(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacedButNotUpdatedError
+
+    _recording(monkeypatch)
+
+    def placed_badly(**kwargs: Any) -> str:  # noqa: ANN401
+        raise SymbolPlacedButNotUpdatedError(
+            "Placed but fields unconfirmed", placed_id="K-9", reference="R1"
+        )
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", placed_badly)
+    server = build_server("full")
+    result = await call_tool_text(
+        server,
+        "sch_draw",
+        {"symbols": [{"library": "Device", "symbol": "R", "ref": "R1", "x": 0, "y": 0}]},
+    )
+    assert "Already placed: R1 (K-9)" in result

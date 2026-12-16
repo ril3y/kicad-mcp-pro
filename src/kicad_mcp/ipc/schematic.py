@@ -66,6 +66,7 @@ from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
     KIID,
     DocumentSpecifier,
     DocumentType,
+    ItemRequestStatus,
 )
 from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
     GlobalLabel,
@@ -90,6 +91,35 @@ DEFAULT_LABEL_TEXT_SIZE_NM = 1_270_000
 
 def mm_to_nm(value_mm: float) -> int:
     return int(round(value_mm * 1_000_000))
+
+
+class SchematicCreateIncompleteError(ApiError):
+    """KiCad did not confirm every item of a CreateItems request.
+
+    KiCad commits the items it accepted even when it refuses others, so some of the
+    batch may be on the sheet. ``created_ids`` holds the KIIDs KiCad confirmed (an
+    empty string where it confirmed an item but its id could not be read),
+    ``failures`` one line per refused item, and ``requested`` the batch size.
+    """
+
+    def __init__(
+        self, message: str, *, created_ids: list[str], failures: list[str], requested: int
+    ) -> None:
+        super().__init__(message)
+        self.created_ids = created_ids
+        self.failures = failures
+        self.requested = requested
+
+
+def _created_id(result: ItemCreationResult, sent: Message) -> str:
+    """The KIID of a created item, read back as the type that was sent ("" if not)."""
+    echo = type(sent)()
+    try:
+        if result.item.Unpack(echo):
+            return str(echo.id.value)
+    except Exception:  # noqa: BLE001 - an unreadable echo is reported as an unknown id
+        return ""
+    return ""
 
 
 def _require_item_status(
@@ -210,8 +240,29 @@ class Schematic:
             any_item.Pack(item)
             command.items.append(any_item)
         response = self._client.send(command, CreateItemsResponse)
-        _require_item_status(response)
-        return list(response.created_items)
+        results = list(response.created_items)
+        created_ids: list[str] = []
+        failures: list[str] = []
+        for index, result in enumerate(results):
+            if result.status.code == ItemStatusCode.ISC_OK:
+                created_ids.append(_created_id(result, items[index]) if index < len(items) else "")
+            else:
+                kind = type(items[index]).__name__ if index < len(items) else "?"
+                code = ItemStatusCode.Name(result.status.code)
+                failures.append(
+                    f"item {index + 1} ({kind}): {code} {result.status.error_message}".strip()
+                )
+        if response.status != ItemRequestStatus.IRS_OK or len(results) != len(items) or failures:
+            detail = "; ".join(failures) if failures else "no reason given"
+            raise SchematicCreateIncompleteError(
+                f"KiCad confirmed {len(created_ids)} of {len(items)} schematic item(s) "
+                f"(request status {ItemRequestStatus.Name(response.status)}, "
+                f"{len(results)} result(s)): {detail}",
+                created_ids=created_ids,
+                failures=failures,
+                requested=len(items),
+            )
+        return results
 
     def update_items(self, items: list[Message]) -> list[ItemUpdateResult]:
         from kicad_mcp.ipc._master_client import MasterAny as Any  # noqa

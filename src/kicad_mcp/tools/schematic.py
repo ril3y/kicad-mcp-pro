@@ -3940,41 +3940,77 @@ def register(mcp: FastMCP) -> None:
         except (TypeError, ValueError) as exc:
             return f"Nothing was drawn: {where}: {exc}."
 
-        placed: list[str] = []  # "REF (KIID)" of each symbol placed so far
+        from kicad_mcp.ipc._master_client import ApiError
+        from kicad_mcp.ipc.runtime_gate import (
+            SchematicIPCRequiredError,
+            SymbolPlacedButNotUpdatedError,
+        )
+        from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
 
-        def stopped(what: str, exc: Exception) -> str:
-            done = ", ".join(placed) if placed else "nothing"
-            again = (
-                " Those are on the sheet: do not run the whole batch again; send only "
-                "what was not drawn."
-                if placed
-                else ""
-            )
-            return (
-                f"Stopped: could not {what}: {exc}\n"
-                f"Already placed: {done}. No wires, junctions, labels or no-connects "
-                f"were drawn.{again}"
-            )
+        placed: list[str] = []  # "REF (KIID)" of each symbol placed so far
+        retry = (
+            "Do not run the whole batch again: send only what was not drawn, after "
+            "checking the sheet."
+        )
+        not_drawn = "No wires, junctions, labels or no-connects were drawn."
+
+        def stopped(what: str, exc: Exception, others: str, *, changed: bool = False) -> str:
+            done = ", ".join(placed) if placed else "no symbols"
+            again = f" {retry}" if placed or changed else ""
+            return f"Stopped: could not {what}: {exc}\nAlready placed: {done}. {others}{again}"
 
         for job in [*symbol_jobs, *power_jobs]:
+            label = job["reference"] or "?"
+            what = (
+                f"place power symbol {job['symbol_name']}"
+                if job["library"] == "power"
+                else f"place {job['library']}:{job['symbol_name']} as {label}"
+            )
             try:
                 outcome = route_schematic_place_symbol(**job)
-            except Exception as exc:  # noqa: BLE001 - report which part failed and stop
-                what = (
-                    f"place power symbol {job['symbol_name']}"
-                    if job["library"] == "power"
-                    else f"place {job['library']}:{job['symbol_name']} as {job['reference'] or '?'}"
+            except SymbolPlacedButNotUpdatedError as exc:
+                placed.append(f"{exc.reference} ({exc.placed_id})")
+                return stopped(what, exc, not_drawn)
+            except (SchematicIPCRequiredError, ApiError, ValueError) as exc:
+                # KiCad refused it, or it was never sent.
+                return stopped(what, exc, not_drawn)
+            except Exception as exc:  # noqa: BLE001 - no answer: it may have been placed
+                return stopped(
+                    what,
+                    exc,
+                    f"{label} may or may not have been placed; check the sheet for it. "
+                    + not_drawn,
+                    changed=True,
                 )
-                return stopped(what, exc)
             kiid = re.search(r"KIID=([^\s.]+)", outcome)
-            placed.append(f"{job['reference'] or '?'} ({kiid.group(1) if kiid else 'id unknown'})")
+            placed.append(f"{label} ({kiid.group(1) if kiid else 'id unknown'})")
 
         warning = ""
         if protos:
+            what = "draw the wires, junctions, labels and no-connects"
             try:
                 outcome = route_schematic_create(protos)
-            except Exception as exc:  # noqa: BLE001 - the symbols above are already placed
-                return stopped("draw the wires, junctions, labels and no-connects", exc)
+            except SchematicCreateIncompleteError as exc:
+                # KiCad keeps the items it accepted even when it refuses others.
+                ids = ", ".join(i or "id unknown" for i in exc.created_ids) or "none"
+                refused = "; ".join(exc.failures) or "no reason given"
+                return stopped(
+                    what,
+                    exc,
+                    f"KiCad created {len(exc.created_ids)} of {exc.requested} wire/junction/"
+                    f"label/no-connect item(s) (ids: {ids}). Refused: {refused}.",
+                    changed=bool(exc.created_ids),
+                )
+            except SchematicIPCRequiredError as exc:
+                return stopped(what, exc, not_drawn)
+            except Exception as exc:  # noqa: BLE001 - no clear answer: outcome unknown
+                return stopped(
+                    what,
+                    exc,
+                    "The wires, junctions, labels and no-connects may or may not have been "
+                    "drawn; check the sheet before sending them again.",
+                    changed=True,
+                )
             if "verification failed" in str(outcome):
                 warning = f"\nWarning: {outcome}"
 

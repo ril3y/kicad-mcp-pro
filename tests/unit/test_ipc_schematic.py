@@ -58,6 +58,7 @@ from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
 from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
     DocumentSpecifier,
     DocumentType,
+    ItemRequestStatus,
 )
 from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
     GlobalLabel,
@@ -133,6 +134,7 @@ def _ok_create_response(item: Message) -> CreateItemsResponse:
     """Build a ``CreateItemsResponse`` echoing one OK-status item."""
 
     response = CreateItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK
     result = ItemCreationResult()
     result.status.code = ItemStatusCode.ISC_OK
     any_item = MasterAny()
@@ -465,6 +467,7 @@ def test_create_items_packs_each_into_any_and_copies_document(
     nc_echo.id.value = "nc1"
 
     response = CreateItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK
     for echo in (junc_echo, nc_echo):
         result = ItemCreationResult()
         result.status.code = ItemStatusCode.ISC_OK
@@ -504,6 +507,38 @@ def test_create_items_raises_on_non_ok_per_item_status(
         schematic.create_items([Junction()])
 
 
+def test_create_items_reports_what_kicad_confirmed_when_it_refuses_some(
+    schematic: Schematic, client: FakeClient
+) -> None:
+    from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
+
+    echo = Junction()
+    echo.id.value = "j1"
+    response = _ok_create_response(echo)
+    refused = response.created_items.add()
+    refused.status.code = ItemStatusCode.ISC_INVALID_DATA
+    refused.status.error_message = "bad label"
+    client.queue(response)
+
+    with pytest.raises(SchematicCreateIncompleteError, match="confirmed 1 of 2") as caught:
+        schematic.create_items([Junction(), NoConnectMarker()])
+    assert caught.value.created_ids == ["j1"]
+    assert caught.value.failures == ["item 2 (NoConnectMarker): ISC_INVALID_DATA bad label"]
+    assert caught.value.requested == 2
+
+
+def test_create_items_refuses_an_unconfirmed_request(
+    schematic: Schematic, client: FakeClient
+) -> None:
+    from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
+
+    response = _ok_create_response(Junction())
+    response.status = ItemRequestStatus.IRS_DOCUMENT_NOT_FOUND
+    client.queue(response)
+    with pytest.raises(SchematicCreateIncompleteError, match="IRS_DOCUMENT_NOT_FOUND"):
+        schematic.create_items([Junction()])
+
+
 def test_update_items_packs_each_into_any_and_copies_document(
     schematic: Schematic, client: FakeClient, doc: DocumentSpecifier
 ) -> None:
@@ -537,7 +572,7 @@ def test_create_single_raises_when_response_has_no_items(
     # must surface it as ApiError, not IndexError.
     client.queue(CreateItemsResponse())
 
-    with pytest.raises(ApiError, match="no created item"):
+    with pytest.raises(ApiError, match="confirmed 0 of 1"):
         schematic.add_junction(0.0, 0.0)
 
 
@@ -547,6 +582,7 @@ def test_create_single_raises_when_unpack_fails(schematic: Schematic, client: Fa
     # We Pack a Junction into the Any but ask the wrapper to add a
     # GlobalLabel; Unpack into GlobalLabel should refuse a Junction Any.
     response = CreateItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK
     result = ItemCreationResult()
     result.status.code = ItemStatusCode.ISC_OK
     any_item = MasterAny()
