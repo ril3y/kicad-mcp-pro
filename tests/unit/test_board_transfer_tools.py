@@ -168,7 +168,6 @@ def test_sheet_block_grows_to_hold_its_pins(monkeypatch: pytest.MonkeyPatch) -> 
     from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
         GetItemsResponse,
         GetOpenDocumentsResponse,
-        UpdateItemsResponse,
     )
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
     from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
@@ -202,7 +201,7 @@ def test_sheet_block_grows_to_hold_its_pins(monkeypatch: pytest.MonkeyPatch) -> 
                 reply.items.append(packed)
                 return reply
             sent["update"] = command
-            return UpdateItemsResponse()
+            return _acknowledged(command)
 
     monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     names = [f"SIG{index}" for index in range(10)]
@@ -258,9 +257,25 @@ def _sheet_pin_client(block: Any, sent: dict[str, Any]) -> Any:  # noqa: ANN401
                 reply.items.append(packed)
                 return reply
             sent["update"] = command
-            return UpdateItemsResponse()
+            if sent.get("silent"):
+                return UpdateItemsResponse()
+            return _acknowledged(command)
 
     return Client
+
+
+def _acknowledged(command: Any) -> Any:  # noqa: ANN401
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        ItemStatusCode,
+        UpdateItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    reply = UpdateItemsResponse()
+    reply.status = ItemRequestStatus.IRS_OK
+    for _item in command.items:
+        reply.updated_items.add().status.code = ItemStatusCode.ISC_OK
+    return reply
 
 
 def _block_with_left_pin_at(offset_mm: float) -> Any:  # noqa: ANN401
@@ -366,3 +381,84 @@ def test_sheet_pin_named_twice_in_one_call_is_added_once(monkeypatch: pytest.Mon
     sent["update"].items[0].Unpack(updated)
     assert [pin.text.text for pin in updated.pins] == ["A", "B"]
     assert [added for _n, _x, _y, added in results] == [True, False]
+
+
+def _with_bottom_pin(block: Any) -> Any:  # noqa: ANN401
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    pin = block.pins.add()
+    pin.text.text = "BOT"
+    pin.side = sch_types.SHS_BOTTOM
+    pin.position.x_nm = block.position.x_nm + 5_080_000
+    pin.position.y_nm = block.position.y_nm + block.size.y_nm
+    return block
+
+
+def test_block_with_a_bottom_pin_is_not_grown(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Growing the block would move the bottom pin away from its wire.
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {}
+    block = _with_bottom_pin(_block_with_left_pin_at(5.08))
+    with pytest.raises(ValueError, match="bottom edge.*BOT"):
+        runtime_gate.route_schematic_add_sheet_pins(
+            "Controller",
+            [{"name": f"P{i}", "side": "left"} for i in range(8)],
+            kicad_factory=_sheet_pin_client(block, sent),
+        )
+    assert "update" not in sent
+
+
+def test_block_with_a_bottom_pin_takes_pins_that_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {}
+    block = _with_bottom_pin(_block_with_left_pin_at(5.08))
+    runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": "B", "side": "left"}],
+        kicad_factory=_sheet_pin_client(block, sent),
+    )
+    updated = sch_types.SheetSymbol()
+    sent["update"].items[0].Unpack(updated)
+    assert updated.size.y_nm == 20_320_000
+    bottom = [pin for pin in updated.pins if pin.text.text == "BOT"][0]
+    assert bottom.position.y_nm == 50_000_000 + 20_320_000
+
+
+def test_sheet_pin_update_needs_kicad_to_confirm_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp.ipc import runtime_gate
+    from kicad_mcp.ipc._master_client import ApiError
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {"silent": True}
+    with pytest.raises(ApiError, match="did not apply"):
+        runtime_gate.route_schematic_add_sheet_pins(
+            "Controller",
+            [{"name": "B", "side": "left"}],
+            kicad_factory=_sheet_pin_client(_block_with_left_pin_at(5.08), sent),
+        )
+
+
+def test_explicit_positions_are_reserved_before_automatic_pins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    block = _block_with_left_pin_at(2.54)
+    del block.pins[:]
+    sent: dict[str, Any] = {}
+    results = runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": "AUTO", "side": "left"}, {"name": "FIXED", "side": "left", "offset_mm": 2.54}],
+        kicad_factory=_sheet_pin_client(block, sent),
+    )
+    # Reported in the order asked for, with the fixed pin where it was asked to be.
+    assert [(name, round(y - 50.0, 2)) for name, _x, y, _a in results] == [
+        ("AUTO", 5.08),
+        ("FIXED", 2.54),
+    ]

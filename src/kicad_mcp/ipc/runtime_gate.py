@@ -619,7 +619,10 @@ def route_schematic_add_sheet_pins(
         UpdateItems,
         UpdateItemsResponse,
     )
-    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_SHEET
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
 
@@ -672,10 +675,12 @@ def route_schematic_add_sheet_pins(
             slot += 1
         return slot * slot_nm
 
-    # Allocate every new pin first, then size the block to hold the lowest one.
+    # Allocate every new pin first, then size the block to hold the lowest one. Pins
+    # given a position are placed before automatic ones, so an automatic pin never
+    # takes a slot asked for later in the same call.
     planned: list[tuple[str, str, str, int]] = []  # (name, side, shape, offset_nm)
     results: list[tuple[str, float, float, bool]] = []
-    for spec in pins:
+    for spec in sorted(pins, key=lambda spec: "offset_mm" not in spec):
         name = str(spec["name"])
         if name in existing or any(name == planned_name for planned_name, *_ in planned):
             continue
@@ -704,6 +709,17 @@ def route_schematic_add_sheet_pins(
     needed_nm = lowest + slot_nm
     grew = bool(planned) and needed_nm > block.size.y_nm
     if grew:
+        # KiCad re-seats bottom-edge pins on the new bottom edge, which would leave
+        # their wires behind, so a block with them is not grown.
+        bottom = [pin.text.text for pin in block.pins if pin.side == sch_types.SHS_BOTTOM]
+        if bottom:
+            raise ValueError(
+                f"Sheet block {sheet!r} would have to grow to "
+                f"{needed_nm / 1e6:.2f} mm to hold the new pins, but it has pins on its "
+                f"bottom edge ({', '.join(bottom)}) that would move off their wires. "
+                "Make the block taller in eeschema first, or give the pins positions "
+                "that fit."
+            )
         delta = needed_nm - block.size.y_nm
         block.size.y_nm = needed_nm
         # The file-name field sits under the block; keep it there. Pins keep their
@@ -736,13 +752,18 @@ def route_schematic_add_sheet_pins(
         packed.Pack(block)
         update.items.append(packed)
         response = client.send(update, UpdateItemsResponse)
-        for result in response.updated_items:
-            if result.status.code != ItemStatusCode.ISC_OK:
-                raise ApiError(
-                    f"KiCad rejected the sheet pin update: {result.status.error_message}",
-                    status_code=int(result.status.code),
-                    raw_message=result.status.error_message,
-                )
+        updated = list(response.updated_items)
+        if response.status != ItemRequestStatus.IRS_OK or len(updated) != 1:
+            raise ApiError(
+                f"KiCad did not apply the sheet pin update on {sheet!r}: request status "
+                f"{ItemRequestStatus.Name(response.status)}, {len(updated)} item result(s)."
+            )
+        if updated[0].status.code != ItemStatusCode.ISC_OK:
+            raise ApiError(
+                f"KiCad rejected the sheet pin update: {updated[0].status.error_message}",
+                status_code=int(updated[0].status.code),
+                raw_message=updated[0].status.error_message,
+            )
     return results
 
 
