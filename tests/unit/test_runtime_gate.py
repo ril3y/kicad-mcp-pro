@@ -722,8 +722,7 @@ def _open_place_client(
         ],
         PlaceSymbolFromLibrary: [place_response or _place_response()],
     }
-    if update_response is not None:
-        responses[UpdateItems] = [update_response]
+    responses[UpdateItems] = [update_response or _update_ok()]
     return FakeClient(responses_by_cmd=responses)
 
 
@@ -878,8 +877,13 @@ def test_route_place_symbol_update_rejection_raises() -> None:
     result.status.code = ItemStatusCode.ISC_INVALID_DATA
     result.status.error_message = "bad field"
     rejected.updated_items.append(result)
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacedButNotUpdatedError
+
+    rejected.status = ItemRequestStatus.IRS_OK
     client = _open_place_client(update_response=rejected)
-    with pytest.raises(ApiError, match="bad field"):
+
+    with pytest.raises(SymbolPlacedButNotUpdatedError, match="bad field"):
         route_schematic_place_symbol(
             library="Device",
             symbol_name="R",
@@ -888,6 +892,29 @@ def test_route_place_symbol_update_rejection_raises() -> None:
             value="10k",
             kicad_factory=lambda: client,
         )
+
+
+def test_route_place_symbol_unconfirmed_update_names_the_placed_symbol() -> None:
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacedButNotUpdatedError
+
+    client = _open_place_client(
+        _place_response("KIID-abc-123", reference="R1"), update_response=UpdateItemsResponse()
+    )
+    with pytest.raises(SymbolPlacedButNotUpdatedError) as caught:
+        route_schematic_place_symbol(
+            library="Device",
+            symbol_name="R",
+            x_mm=0.0,
+            y_mm=0.0,
+            reference="R1",
+            value="10k",
+            kicad_factory=lambda: client,
+        )
+    assert caught.value.placed_id == "KIID-abc-123"
+    assert caught.value.reference == "R1"
+    message = str(caught.value)
+    assert "R1" in message and "KIID-abc-123" in message
+    assert "do not place it again" in message
 
 
 def test_route_place_symbol_empty_response_raises() -> None:

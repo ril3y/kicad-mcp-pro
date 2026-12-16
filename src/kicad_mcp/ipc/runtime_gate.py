@@ -113,6 +113,19 @@ class SchematicIPCRequiredError(RuntimeError):
         self.reason = reason
 
 
+class SymbolPlacedButNotUpdatedError(RuntimeError):
+    """A symbol was placed, but KiCad did not confirm the follow-up field update.
+
+    The symbol is on the sheet: placing it again would make a duplicate. Carries the
+    placed symbol's ``placed_id`` (KIID) and ``reference`` so callers can say which.
+    """
+
+    def __init__(self, message: str, *, placed_id: str, reference: str) -> None:
+        super().__init__(message)
+        self.placed_id = placed_id
+        self.reference = reference
+
+
 # ---------------------------------------------------------------------------
 # Version detection
 # ---------------------------------------------------------------------------
@@ -983,7 +996,10 @@ def route_schematic_place_symbol(
     from kicad_mcp._master_proto.mp.common.commands.library_commands_pb2 import (
         PlaceFromLibraryResponse,
     )
-    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
     from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
         PlaceSymbolFromLibrary,
     )
@@ -1049,14 +1065,35 @@ def route_schematic_place_symbol(
         packed.Pack(placed)
         update.items.append(packed)
         update_response = client.send(update, UpdateItemsResponse)
-        for result in update_response.updated_items:
-            if result.status.code != ItemStatusCode.ISC_OK:
-                raise ApiError(
-                    f"Placed {library}:{symbol_name} but KiCad rejected the field update: "
-                    f"{result.status.error_message}",
-                    status_code=int(result.status.code),
-                    raw_message=result.status.error_message,
+        results = list(update_response.updated_items)
+        problem = ""
+        if update_response.status != ItemRequestStatus.IRS_OK or len(results) != 1:
+            problem = (
+                f"KiCad did not confirm it (request status "
+                f"{ItemRequestStatus.Name(update_response.status)}, "
+                f"{len(results)} item result(s))"
+            )
+        elif results[0].status.code != ItemStatusCode.ISC_OK:
+            problem = f"KiCad rejected it: {results[0].status.error_message}"
+        if problem:
+            wanted = ", ".join(
+                part
+                for part, asked in (
+                    (f"value {value!r}", bool(value)),
+                    (f"footprint {footprint!r}", bool(footprint)),
+                    ("mirroring", mirror_x or mirror_y),
                 )
+                if asked
+            )
+            placed_ref = placed.reference_field.text.text or reference or "(auto-ref)"
+            raise SymbolPlacedButNotUpdatedError(
+                f"Placed {library}:{symbol_name} as {placed_ref} (KIID={placed.id.value}), "
+                f"but setting its {wanted} did not take effect: {problem}. The symbol is on "
+                "the sheet; do not place it again. Fix its fields with "
+                "sch_update_properties or in eeschema.",
+                placed_id=placed.id.value,
+                reference=placed_ref,
+            )
 
     placed_id = placed.id.value
     placed_ref = placed.reference_field.text.text or reference
@@ -1993,6 +2030,7 @@ __all__ = (
     "route_schematic_create",
     "route_schematic_delete_by_reference",
     "route_schematic_place_symbol",
+    "SymbolPlacedButNotUpdatedError",
     "route_schematic_save",
 )
 

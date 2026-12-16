@@ -82,3 +82,98 @@ async def test_sch_draw_stops_at_the_first_part_that_cannot_be_placed(
 
     assert "could not place Nope:X as U9" in result
     assert created == []
+
+
+def _recording(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
+    placed: list[Any] = []
+    created: list[Any] = []
+
+    def fake_place(**kwargs: Any) -> str:  # noqa: ANN401
+        placed.append(kwargs)
+        return f"Placed as {kwargs['reference']}. KIID=id-{len(placed)}. hint"
+
+    def fake_create(items: list[Any]) -> str:
+        created.extend(items)
+        return "ok"
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", fake_place)
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", fake_create)
+    return placed, created
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("args", "complaint"),
+    [
+        ({"wires": [[1, 2, 3]]}, "wires[0]"),
+        ({"junctions": [[1]]}, "junctions[0]"),
+        ({"labels": [{"x": 0, "y": 0}]}, "labels[0]"),
+        ({"hier_labels": [{"name": "A", "x": 0}]}, "hier_labels[0]"),
+        ({"no_connects": [[0, 0], [1]]}, "no_connects[1]"),
+        ({"power": [{"name": "GND", "x": 0, "y": 0, "rotation": 45}]}, "power[0]"),
+        ({"symbols": [{"library": "Device", "x": 0, "y": 0}]}, "symbols[0]"),
+    ],
+)
+async def test_sch_draw_checks_the_whole_batch_before_drawing(
+    sample_project: object,
+    monkeypatch: pytest.MonkeyPatch,
+    args: dict[str, Any],
+    complaint: str,
+) -> None:
+    placed, created = _recording(monkeypatch)
+    server = build_server("full")
+    good_symbol = {"library": "Device", "symbol": "R", "ref": "R1", "x": 0, "y": 0}
+    batch = {"symbols": [good_symbol], **args}
+    if "symbols" in args:
+        batch["symbols"] = [good_symbol, *args["symbols"]]
+        complaint = "symbols[1]"
+    result = await call_tool_text(server, "sch_draw", batch)
+    assert result.startswith("Nothing was drawn")
+    assert complaint in result
+    assert placed == []
+    assert created == []
+
+
+@pytest.mark.anyio
+async def test_sch_draw_reports_exactly_what_was_placed_when_it_stops(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    placed, created = _recording(monkeypatch)
+
+    def place_then_fail(**kwargs: Any) -> str:  # noqa: ANN401
+        if kwargs["reference"] == "R2":
+            raise RuntimeError("Symbol not found")
+        placed.append(kwargs)
+        return f"Placed. KIID=id-{kwargs['reference']}. hint"
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", place_then_fail)
+    server = build_server("full")
+    result = await call_tool_text(
+        server,
+        "sch_draw",
+        {
+            "symbols": [
+                {"library": "Device", "symbol": "R", "ref": "R1", "x": 0, "y": 0},
+                {"library": "Device", "symbol": "R", "ref": "R2", "x": 10, "y": 0},
+            ],
+            "wires": [[0, 0, 2.54, 0]],
+        },
+    )
+    assert "could not place Device:R as R2" in result
+    assert "Already placed: R1 (id-R1)" in result
+    assert "do not run the whole batch again" in result
+    assert created == []
+
+
+@pytest.mark.anyio
+async def test_sch_draw_passes_on_a_verification_warning(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _recording(monkeypatch)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic.route_schematic_create",
+        lambda items: "Added 1 schematic item(s) via IPC, but post-write verification failed: x",
+    )
+    server = build_server("full")
+    result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
+    assert "post-write verification failed" in result

@@ -3859,72 +3859,124 @@ def register(mcp: FastMCP) -> None:
             Counts of what was placed, and the first error if a symbol could not be placed.
         """
 
-        def point(x: float, y: float) -> tuple[float, float]:
+        def point(x: Any, y: Any) -> tuple[float, float]:  # noqa: ANN401
             return _snap_wire_coord(float(x)), _snap_wire_coord(float(y))
 
-        placed_symbols = 0
-        for entry in symbols or []:
-            x, y = point(entry["x"], entry["y"])
-            try:
-                route_schematic_place_symbol(
-                    library=str(entry["library"]),
-                    symbol_name=str(entry["symbol"]),
-                    x_mm=x,
-                    y_mm=y,
-                    reference=str(entry.get("ref", "")),
-                    unit=int(entry.get("unit", 1)),
-                    orientation_degrees=int(entry.get("rotation", 0)),
+        def numbers(value: Any, count: int) -> list[Any]:  # noqa: ANN401
+            if not isinstance(value, (list, tuple)) or len(value) != count:
+                raise ValueError(f"needs {count} numbers, got {value!r}")
+            return list(value)
+
+        def rotation(entry: dict[str, Any]) -> int:
+            angle = int(entry.get("rotation", 0))
+            if angle not in (0, 90, 180, 270):
+                raise ValueError(f"rotation must be 0, 90, 180 or 270, got {angle}")
+            return angle
+
+        # Check and build the whole batch before anything is sent, so a bad entry
+        # anywhere leaves the sheet untouched.
+        symbol_jobs: list[dict[str, Any]] = []
+        power_jobs: list[dict[str, Any]] = []
+        protos: list[Any] = []
+        where = ""
+        try:
+            for index, entry in enumerate(symbols or []):
+                where = f"symbols[{index}]"
+                x, y = point(entry["x"], entry["y"])
+                unit = int(entry.get("unit", 1))
+                if unit < 1:
+                    raise ValueError(f"unit must be 1 or more, got {unit}")
+                symbol_jobs.append(
+                    {
+                        "library": str(entry["library"]),
+                        "symbol_name": str(entry["symbol"]),
+                        "x_mm": x,
+                        "y_mm": y,
+                        "reference": str(entry.get("ref", "")),
+                        "unit": unit,
+                        "orientation_degrees": rotation(entry),
+                    }
                 )
+            for index, entry in enumerate(power or []):
+                where = f"power[{index}]"
+                x, y = point(entry["x"], entry["y"])
+                name = str(entry["name"])
+                prefix = "#FLG" if name == "PWR_FLAG" else "#PWR"
+                power_jobs.append(
+                    {
+                        "library": "power",
+                        "symbol_name": name,
+                        "x_mm": x,
+                        "y_mm": y,
+                        "reference": f"{prefix}{power_ref_start + index:03d}",
+                        "unit": 1,
+                        "orientation_degrees": rotation(entry),
+                    }
+                )
+            for index, wire in enumerate(wires or []):
+                where = f"wires[{index}]"
+                x1, y1, x2, y2 = numbers(wire, 4)
+                protos.append(build_wire_proto(*point(x1, y1), *point(x2, y2)))
+            for index, junction in enumerate(junctions or []):
+                where = f"junctions[{index}]"
+                protos.append(build_junction_proto(*point(*numbers(junction, 2))))
+            for index, entry in enumerate(labels or []):
+                where = f"labels[{index}]"
+                protos.append(
+                    build_local_label_proto(*point(entry["x"], entry["y"]), str(entry["name"]))
+                )
+            for index, entry in enumerate(hier_labels or []):
+                where = f"hier_labels[{index}]"
+                protos.append(
+                    build_hierarchical_label_proto(
+                        *point(entry["x"], entry["y"]), str(entry["name"])
+                    )
+                )
+            for index, marker in enumerate(no_connects or []):
+                where = f"no_connects[{index}]"
+                protos.append(build_no_connect_proto(*point(*numbers(marker, 2))))
+        except KeyError as exc:
+            return f"Nothing was drawn: {where} is missing {exc}."
+        except (TypeError, ValueError) as exc:
+            return f"Nothing was drawn: {where}: {exc}."
+
+        placed: list[str] = []  # "REF (KIID)" of each symbol placed so far
+
+        def stopped(what: str, exc: Exception) -> str:
+            done = ", ".join(placed) if placed else "nothing"
+            again = (
+                " Those are on the sheet: do not run the whole batch again; send only "
+                "what was not drawn."
+                if placed
+                else ""
+            )
+            return (
+                f"Stopped: could not {what}: {exc}\n"
+                f"Already placed: {done}. No wires, junctions, labels or no-connects "
+                f"were drawn.{again}"
+            )
+
+        for job in [*symbol_jobs, *power_jobs]:
+            try:
+                outcome = route_schematic_place_symbol(**job)
             except Exception as exc:  # noqa: BLE001 - report which part failed and stop
-                return (
-                    f"Stopped: could not place {entry.get('library')}:{entry.get('symbol')} "
-                    f"as {entry.get('ref', '?')}: {exc}\n"
-                    f"Placed before the error: {placed_symbols} symbol(s). Nothing else was drawn."
+                what = (
+                    f"place power symbol {job['symbol_name']}"
+                    if job["library"] == "power"
+                    else f"place {job['library']}:{job['symbol_name']} as {job['reference'] or '?'}"
                 )
-            placed_symbols += 1
+                return stopped(what, exc)
+            kiid = re.search(r"KIID=([^\s.]+)", outcome)
+            placed.append(f"{job['reference'] or '?'} ({kiid.group(1) if kiid else 'id unknown'})")
 
-        placed_power = 0
-        for offset, entry in enumerate(power or []):
-            x, y = point(entry["x"], entry["y"])
-            name = str(entry["name"])
-            prefix = "#FLG" if name == "PWR_FLAG" else "#PWR"
-            try:
-                route_schematic_place_symbol(
-                    library="power",
-                    symbol_name=name,
-                    x_mm=x,
-                    y_mm=y,
-                    reference=f"{prefix}{power_ref_start + offset:03d}",
-                    unit=1,
-                    orientation_degrees=int(entry.get("rotation", 0)),
-                )
-            except Exception as exc:  # noqa: BLE001
-                return (
-                    f"Stopped: could not place power symbol {name}: {exc}\n"
-                    f"Placed before the error: {placed_symbols} symbol(s), "
-                    f"{placed_power} power symbol(s). Nothing else was drawn."
-                )
-            placed_power += 1
-
-        protos = []
-        for wire in wires or []:
-            x1, y1 = point(wire[0], wire[1])
-            x2, y2 = point(wire[2], wire[3])
-            protos.append(build_wire_proto(x1, y1, x2, y2))
-        for junction in junctions or []:
-            protos.append(build_junction_proto(*point(junction[0], junction[1])))
-        for entry in labels or []:
-            protos.append(
-                build_local_label_proto(*point(entry["x"], entry["y"]), str(entry["name"]))
-            )
-        for entry in hier_labels or []:
-            protos.append(
-                build_hierarchical_label_proto(*point(entry["x"], entry["y"]), str(entry["name"]))
-            )
-        for marker in no_connects or []:
-            protos.append(build_no_connect_proto(*point(marker[0], marker[1])))
+        warning = ""
         if protos:
-            route_schematic_create(protos)
+            try:
+                outcome = route_schematic_create(protos)
+            except Exception as exc:  # noqa: BLE001 - the symbols above are already placed
+                return stopped("draw the wires, junctions, labels and no-connects", exc)
+            if "verification failed" in str(outcome):
+                warning = f"\nWarning: {outcome}"
 
         from kicad_mcp.ipc.runtime_gate import _open_schematic_for_ipc
 
@@ -3933,11 +3985,11 @@ def register(mcp: FastMCP) -> None:
         except Exception as exc:  # noqa: BLE001 - the drawing itself succeeded
             target = f"unknown ({exc})"
         return (
-            f"Drew {placed_symbols} symbol(s), {placed_power} power symbol(s), "
+            f"Drew {len(symbol_jobs)} symbol(s), {len(power_jobs)} power symbol(s), "
             f"{len(wires or [])} wire(s), {len(junctions or [])} junction(s), "
             f"{len(labels or [])} label(s), {len(hier_labels or [])} hierarchical label(s), "
             f"{len(no_connects or [])} no-connect(s) on sheet {target}, over IPC. "
-            "Call sch_save() to keep them."
+            f"Call sch_save() to keep them.{warning}"
         )
 
     @mcp.tool()
