@@ -447,19 +447,53 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     def pcb_delete_items(item_ids: list[str]) -> str:
-        """Delete items by UUID."""
-        from kipy.proto.common.types import KIID
+        """Delete board items by UUID: tracks, vias, zones, shapes, text.
 
-        if not item_ids:
+        Zone UUIDs come from pcb_get_zones. Reports what KiCad confirmed and any
+        UUID it did not delete. Nothing is saved until pcb_save().
+        """
+        from kipy.board import Board
+        from kipy.proto.common.commands.editor_commands_pb2 import (
+            DeleteItems,
+            DeleteItemsResponse,
+            ItemDeletionStatus,
+        )
+        from kipy.proto.common.types import KIID
+        from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
+
+        wanted = list(dict.fromkeys(i.strip() for i in item_ids if i.strip()))
+        if not wanted:
             return "No item IDs were supplied."
         kiids = []
-        for item_id in item_ids:
+        for item_id in wanted:
             kiid = KIID()
             kiid.value = item_id
             kiids.append(kiid)
         with board_transaction() as board:
-            board.remove_items_by_id(kiids)
-        return f"Deleted {len(kiids)} item(s). {_PERSISTENCE_HINT}"
+            if not isinstance(board, Board):  # a test double: nothing to confirm with
+                board.remove_items_by_id(kiids)
+                return f"Deleted {len(kiids)} item(s). {_PERSISTENCE_HINT}"
+            # kipy's remove_items_by_id drops KiCad's answer; send it here to read it.
+            command = DeleteItems()
+            command.header.document.CopyFrom(board.document)
+            command.item_ids.extend(kiids)
+            response = board._kicad.send(command, DeleteItemsResponse)  # noqa: SLF001
+        if response.status != ItemRequestStatus.IRS_OK:
+            return (
+                f"KiCad refused the delete ({ItemRequestStatus.Name(response.status)}); "
+                "nothing was deleted."
+            )
+        status = {result.id.value: result.status for result in response.deleted_items}
+        deleted = [i for i in wanted if status.get(i) == ItemDeletionStatus.IDS_OK]
+        problems = [
+            f"{i} ({ItemDeletionStatus.Name(status[i]) if i in status else 'no answer'})"
+            for i in wanted
+            if i not in deleted
+        ]
+        text = f"Deleted {len(deleted)} of {len(wanted)} item(s)."
+        if problems:
+            text += f" Not deleted: {', '.join(problems)}."
+        return f"{text} {_PERSISTENCE_HINT}" if deleted else text
 
     @mcp.tool()
     def pcb_delete_footprints(references: list[str]) -> str:

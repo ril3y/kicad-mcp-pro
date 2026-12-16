@@ -68,6 +68,87 @@ from .pcb import (
 )
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
+_KEEPOUT_FLAGS = ("copper", "vias", "tracks", "pads", "footprints")
+
+
+def _mm(value_nm: float) -> str:
+    return f"{value_nm / 1_000_000:.3f}".rstrip("0").rstrip(".")
+
+
+def _polyline_points(polyline: Any) -> list[tuple[int, int]]:  # noqa: ANN401
+    """The vertices of a kipy PolyLine in nm; an arc contributes start, mid and end."""
+    points: list[tuple[int, int]] = []
+    for node in getattr(polyline, "nodes", []):
+        if node.has_arc:
+            arc = node.arc
+            points.extend((p.x, p.y) for p in (arc.start, arc.mid, arc.end))
+        else:
+            points.append((node.point.x, node.point.y))
+    return points
+
+
+def _ring_area_nm2(points: list[tuple[int, int]]) -> float:
+    """Shoelace area of a closed ring of points, in nm^2."""
+    following = points[1:] + points[:1]
+    twice = sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(points, following, strict=True))
+    return abs(twice) / 2
+
+
+def _polygon_area_mm2(polygon: Any) -> float:  # noqa: ANN401
+    """Area of a kipy PolygonWithHoles in mm^2: the outline less its holes."""
+    area = _ring_area_nm2(_polyline_points(polygon.outline))
+    area -= sum(_ring_area_nm2(_polyline_points(hole)) for hole in polygon.holes)
+    return area / 1e12
+
+
+def _zone_layer_name(layer: int) -> str:
+    return str(BoardLayer.Name(layer)).removeprefix("BL_")
+
+
+def _zone_text(index: int, zone: Any, include_outline: bool) -> list[str]:  # noqa: ANN401
+    """One zone, as pcb_get_zones lists it. Attributes a test double lacks are skipped."""
+    zone_id = getattr(getattr(zone, "id", None), "value", "")
+    layers = [_zone_layer_name(layer) for layer in getattr(zone, "layers", [])]
+    parts = [f"{index}. id={zone_id or '?'}", f"name={getattr(zone, 'name', '') or '(unnamed)'}"]
+    proto = getattr(zone, "proto", None)
+    if bool(getattr(zone, "is_rule_area", lambda: False)()):
+        rules = proto.rule_area_settings if proto is not None else None
+        kept = [f for f in _KEEPOUT_FLAGS if rules is not None and getattr(rules, f"keepout_{f}")]
+        parts.append(f"rule_area keepout={','.join(kept) or 'none'}")
+    else:
+        net = getattr(zone, "net", None)
+        parts.append(f"net={getattr(net, 'name', '') or '(none)'}")
+    parts.append(f"layers={','.join(layers) or '?'}")
+    if hasattr(zone, "priority"):
+        parts.append(f"priority={zone.priority}")
+    if hasattr(zone, "filled"):
+        fills = getattr(zone, "filled_polygons", {}) or {}
+        by_layer = {
+            _zone_layer_name(layer): sum(_polygon_area_mm2(p) for p in polygons)
+            for layer, polygons in fills.items()
+        }
+        fill = "filled" if zone.filled else "unfilled"
+        if by_layer:
+            fill += " area_mm2=" + ",".join(f"{k}:{v:.1f}" for k, v in by_layer.items())
+        parts.append(fill)
+    if bool(getattr(zone, "locked", False)):
+        parts.append("locked")
+    lines = [" ".join(parts)]
+    outline = getattr(zone, "outline", None)
+    if outline is not None:
+        points = _polyline_points(outline.outline)
+        if points:
+            xs, ys = [x for x, _ in points], [y for _, y in points]
+            lines.append(
+                f"   bbox_mm=({_mm(min(xs))}, {_mm(min(ys))})-({_mm(max(xs))}, {_mm(max(ys))}) "
+                f"outline_points={len(points)} holes={len(outline.holes)}"
+            )
+            if include_outline:
+                lines.append(
+                    "   outline_mm=" + " ".join(f"({_mm(x)}, {_mm(y)})" for x, y in points)
+                )
+    return lines
+
 
 def register(mcp: FastMCP) -> None:
     """Register the PCB read tools."""
@@ -393,20 +474,48 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @requires_kicad_running
-    def pcb_get_zones() -> str:
-        """List all board copper zones."""
-        zones, total = _limit(cast(Iterable[Any], get_board().get_zones()))
+    def pcb_get_zones(
+        layer: str | None = None,
+        net: str | None = None,
+        include_outline: bool = False,
+    ) -> str:
+        """List the board's zones and rule areas with what is needed to edit them.
+
+        Each zone gives its UUID (for pcb_delete_items), name, net or keepout flags,
+        layers, priority, fill state with filled area per layer, and the outline's
+        bounding box, point and hole counts.
+
+        Args:
+            layer: Only zones on this layer, e.g. "In1_Cu".
+            net: Only zones on this net, e.g. "GND".
+            include_outline: Also list every outline point, in mm.
+        """
+        zones = list(cast(Iterable[Any], get_board().get_zones()))
+        if layer:
+            wanted_layer = layer.strip().removeprefix("BL_").casefold()
+            zones = [
+                zone
+                for zone in zones
+                if any(
+                    _zone_layer_name(z).casefold() == wanted_layer
+                    for z in getattr(zone, "layers", [])
+                )
+            ]
+        if net:
+            zones = [
+                zone for zone in zones if getattr(getattr(zone, "net", None), "name", None) == net
+            ]
+        zones, total = _limit(zones)
         if not zones:
-            return "No zones are present on the active board."
+            return (
+                "No zones match on the active board."
+                if layer or net
+                else ("No zones are present on the active board.")
+            )
 
         lines = [f"Zones ({total} total):"]
         for index, zone in enumerate(zones, start=1):
-            line = f"{index}. name={zone.name or '(unnamed)'} net={zone.net.name or '(none)'}"
-            if hasattr(zone, "layer"):
-                line += f" layer={BoardLayer.Name(zone.layer)}"
-            if hasattr(zone, "layers"):
-                line += f" layers={','.join(BoardLayer.Name(layer) for layer in zone.layers)}"
-            lines.append(line)
+            lines.extend(_zone_text(index, zone, include_outline))
         return "\n".join(lines)
 
     @mcp.tool()
