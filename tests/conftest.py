@@ -339,10 +339,38 @@ def mock_kicad() -> MagicMock:
         yield instance
 
 
+class _ConfiguredBoardDocument:
+    """``board.document`` of a mock board: the configured board, as KiCad reports it.
+
+    Built when read, so it follows the project a test configures. Assign
+    ``board.document`` to make the mock report another document.
+    """
+
+    def __get__(self, board: object, owner: type | None = None) -> object:
+        if "_document" in vars(board):
+            return vars(board)["_document"]
+        from kipy.proto.common.types import DocumentSpecifier, DocumentType
+
+        from kicad_mcp.config import get_config
+
+        cfg = get_config()
+        document = DocumentSpecifier(type=DocumentType.DOCTYPE_PCB)
+        if cfg.project_dir is not None:
+            document.project.path = f"{cfg.project_dir}/"
+            stem_from = cfg.project_file or cfg.pcb_file
+            document.project.name = stem_from.stem if stem_from else ""
+            document.board_filename = cfg.pcb_file.name if cfg.pcb_file else ""
+        return document
+
+    def __set__(self, board: object, value: object) -> None:
+        vars(board)["_document"] = value
+
+
 @pytest.fixture
 def mock_board(mock_kicad: MagicMock) -> MagicMock:
     """Mock the active board object."""
     board = MagicMock()
+    type(board).document = _ConfiguredBoardDocument()  # each MagicMock has its own class
     board.get_tracks.return_value = []
     board.get_vias.return_value = []
     board.get_footprints.return_value = []

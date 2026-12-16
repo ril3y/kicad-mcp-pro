@@ -50,6 +50,45 @@ from .schematic import (
 )
 
 
+def _ipc_outcome_text(verb: str, done: dict[str, Any], sheet: str, hint: str) -> str:
+    """Describe a live edit: what KiCad confirmed, refused and left unanswered."""
+    confirmed = done.get("deleted", done.get("updated", []))
+    lines = []
+    if confirmed:
+        lines.append(f"{verb} {', '.join(confirmed)} on sheet {sheet} via IPC. {hint}")
+    if done.get("request") not in (None, "", "IRS_OK"):
+        lines.append(f"KiCad answered {done['request']} for the request; check the sheet.")
+    if done["refused"]:
+        lines.append("KiCad refused: " + "; ".join(done["refused"]))
+    if done["unconfirmed"]:
+        lines.append(
+            "Not confirmed either way (check the sheet): " + ", ".join(done["unconfirmed"])
+        )
+    return "\n".join(lines)
+
+
+def _file_fallback_refusal(sheet: str, ipc_reason: str) -> str | None:
+    """Why the schematic file must not be edited instead of the live one, if it must not.
+
+    The file holds the root sheet only, and editing it is safe only when no KiCad has
+    the schematic open: a reachable KiCad that merely failed the live-edit checks
+    (an older version, a failed probe) still has it open and would undo the change.
+    """
+    from kicad_mcp.ipc import sch_gate
+
+    if sheet != "/":
+        return (
+            f"KiCad is not reachable ({ipc_reason}), and the schematic file can only be "
+            f"edited on the root sheet, not {sheet}."
+        )
+    if sch_gate.schematic_may_be_open():
+        return (
+            f"KiCad has the schematic open, but it cannot be edited live ({ipc_reason}). "
+            "Editing the file now would be undone by KiCad's next save."
+        )
+    return None
+
+
 def register(mcp: FastMCP) -> None:
     """Register the schematic edit tools."""
 
@@ -209,35 +248,24 @@ def register(mcp: FastMCP) -> None:
         except SchematicIPCRequiredError as exc:
             ipc_unavailable = str(exc)
         else:
-            if not any(done.values()):
+            if not (done["updated"] or done["refused"] or done["unconfirmed"]):
                 return (
                     f"{payload.reference} is not on sheet {sheet}, so nothing was changed. "
                     "Call sch_set_active_sheet() with the sheet it is on."
                 )
-            lines = []
-            if done["updated"]:
-                lines.append(
-                    f"Updated {field_name} on {', '.join(done['updated'])} on sheet {sheet} "
-                    f"via IPC. {SCH_IPC_PERSISTENCE_HINT}"
-                )
-            if done["refused"]:
-                lines.append("KiCad refused: " + "; ".join(done["refused"]))
-            if done["unconfirmed"]:
-                lines.append(
-                    "KiCad did not confirm (check them): " + ", ".join(done["unconfirmed"])
-                )
-            return "\n".join(lines)
-
-        if sheet != "/":
-            return (
-                f"Nothing was changed: KiCad is not reachable ({ipc_unavailable}), and the "
-                f"schematic file can only be edited on the root sheet, not {sheet}."
+            return _ipc_outcome_text(
+                f"Updated {field_name} on", done, sheet, SCH_IPC_PERSISTENCE_HINT
             )
+
+        if refusal := _file_fallback_refusal(sheet, ipc_unavailable):
+            return f"Nothing was changed: {refusal}"
         try:
             with _hardening_tool_context("sch_update_properties"):
                 result = update_symbol_property(payload.reference, field_name, payload.value)
         except hardening.HardeningError as exc:
             return _hardening_error_response(exc)
+        except ValueError as exc:
+            return f"Nothing was changed: {exc}"
         return f"{result}\n{_reload_schematic()}"
 
     @mcp.tool()
@@ -523,7 +551,7 @@ def register(mcp: FastMCP) -> None:
         ipc_unavailable_reason: str | None = None
         sheet = get_active_sheet() or "/"
         try:
-            symbols, _wires = route_schematic_delete_by_reference(payload.reference)
+            done = route_schematic_delete_by_reference(payload.reference)
         except SchematicTargetError as exc:
             # KiCad is up but the target is wrong, ambiguous or unconfirmed: editing the
             # file instead could delete a symbol on a sheet nobody asked for.
@@ -531,20 +559,14 @@ def register(mcp: FastMCP) -> None:
         except SchematicIPCRequiredError as exc:
             ipc_unavailable_reason = str(exc)
         else:
-            if symbols > 0:
+            if not (done["deleted"] or done["refused"] or done["unconfirmed"]):
                 return (
-                    f"Deleted {symbols} symbol(s) for '{payload.reference}' via IPC. "
-                    f"{SCH_IPC_PERSISTENCE_HINT}"
+                    f"{payload.reference} is not on sheet {sheet}, so nothing was deleted. "
+                    "Call sch_set_active_sheet() with the sheet it is on."
                 )
-            return (
-                f"{payload.reference} is not on sheet {sheet}, so nothing was deleted. "
-                "Call sch_set_active_sheet() with the sheet it is on."
-            )
-        if sheet != "/":
-            return (
-                f"Nothing deleted: KiCad is not reachable ({ipc_unavailable_reason}), and the "
-                f"schematic file can only be edited on the root sheet, not {sheet}."
-            )
+            return _ipc_outcome_text("Deleted", done, sheet, SCH_IPC_PERSISTENCE_HINT)
+        if refusal := _file_fallback_refusal(sheet, ipc_unavailable_reason or ""):
+            return f"Nothing deleted: {refusal}"
 
         removed_wire_count = 0
         removed_symbol_count = 0

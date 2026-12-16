@@ -694,12 +694,23 @@ def _live_board_matches_configured(pcb_path: Path) -> bool:
 
 
 def _board_is_open() -> bool:
-    try:
-        get_board()
-    except (KiCadConnectionError, OSError) as exc:
-        logger.debug("board_not_open", error=str(exc))
-        return False
-    return True
+    """True unless the configured board is known not to be open in KiCad.
+
+    A file-based edit may only write the board when KiCad is closed or positively has
+    another file open, and no KiCad holds the board's lock file. An open board that
+    cannot be told apart from the configured one counts as open.
+    """
+    from ..connection import open_board_relation
+    from ..ipc.project_match import lock_file
+
+    relation = open_board_relation()
+    if relation not in ("closed", "different"):
+        return True
+    pcb_file = get_config().pcb_file
+    locked = pcb_file is not None and lock_file(pcb_file).exists()
+    if locked:
+        logger.debug("board_locked_by_kicad", board=str(pcb_file))
+    return locked
 
 
 def _reload_board_after_file_sync() -> str:

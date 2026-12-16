@@ -3388,6 +3388,13 @@ def _update_symbol_property_text_fallback(reference: str, field: str, value: str
         matches = _find_placed_symbol_blocks(current, payload.reference)
         if not matches:
             raise ValueError(f"Reference '{payload.reference}' was not found in the schematic.")
+        units = [int(parsed["unit"]) for _block, _start, _end, parsed in matches]
+        if len(set(units)) != len(units):
+            # A symbol without a unit is unit 1, so "no unit" and "unit 1" collide too.
+            raise ValueError(
+                f"{payload.reference} names {len(matches)} symbols with the same unit in the "
+                "schematic file; fix the duplicate reference first."
+            )
         updated_count = len(matches)
 
         updated = current

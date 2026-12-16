@@ -74,15 +74,16 @@ def route_schematic_delete_by_reference(
     reference: str,
     *,
     kicad_factory: _KiCadFactory | None = None,
-) -> tuple[int, int]:
-    """Delete every SCH_SYMBOL whose reference designator matches ``reference``.
+) -> dict[str, Any]:
+    """Delete every symbol on the active sheet whose reference is ``reference``.
 
-    Returns ``(symbols_deleted, wires_deleted)``. Wires are not auto-removed
-    by this function — only the symbols. (Wire cleanup happens in
-    eeschema when the user reroutes; KiCad does not currently maintain
-    a strict "delete-attached-wires" invariant on IPC delete.)
+    Returns the units KiCad confirmed (``deleted``), refused (``refused``, with the
+    reason) and did not answer for (``unconfirmed``), as reference/unit labels, plus
+    KiCad's request status (``request``). All lists empty means the reference is not
+    on the active sheet and nothing was sent. Attached wires are left alone.
 
-    Raises :class:`SchematicIPCRequiredError` if the gate is closed.
+    Raises :class:`SchematicIPCRequiredError` if KiCad cannot be reached and
+    :class:`SchematicTargetError` if the sheet or KiCad's listing cannot be trusted.
     """
 
     ok, reason = sch_gate.check_ipc_gate(kicad_factory=kicad_factory)
@@ -139,37 +140,43 @@ def route_schematic_delete_by_reference(
         )
     items = list(listing.items)
 
-    delete = DeleteItems()
-    delete.header.document.CopyFrom(doc)
-    matched = 0
+    matches: list[Any] = []
     for any_item in items:
         inst = SchematicSymbolInstance()
-        if not any_item.Unpack(inst):
-            continue
-        if inst.reference_field.text.text == reference and inst.id.value:
-            delete.item_ids.add().value = inst.id.value
-            matched += 1
+        if any_item.Unpack(inst) and inst.reference_field.text.text == reference and inst.id.value:
+            matches.append(inst)
+    result: dict[str, Any] = {"deleted": [], "refused": [], "unconfirmed": [], "request": ""}
+    if not matches:
+        return result
 
-    if matched == 0:
-        return (0, 0)
+    def label(symbol: Any) -> str:  # noqa: ANN401
+        return reference if len(matches) == 1 else f"{reference} unit {symbol.unit.unit or 1}"
 
+    delete = DeleteItems()
+    delete.header.document.CopyFrom(doc)
+    for symbol in matches:
+        delete.item_ids.add().value = symbol.id.value
     response = client.send(delete, DeleteItemsResponse)
-    confirmed = sum(
-        1 for result in response.deleted_items if result.status == ItemDeletionStatus.IDS_OK
-    )
-    if confirmed == 0:
-        # Something may or may not have been deleted: never fall back to the file.
-        raise SchematicTargetError(
-            f"KiCad did not confirm deleting {reference} ({matched} symbol(s) asked, "
-            f"request {ItemRequestStatus.Name(response.status)}); check the sheet."
-        )
+    result["request"] = ItemRequestStatus.Name(response.status)
+    # KiCad may reorder the answers; match them to the ids asked for.
+    status = {r.id.value: r.status for r in response.deleted_items}
+    for symbol in matches:
+        answer = status.get(symbol.id.value)
+        if answer is None:
+            result["unconfirmed"].append(label(symbol))
+        elif answer == ItemDeletionStatus.IDS_OK:
+            result["deleted"].append(label(symbol))
+        else:
+            result["refused"].append(f"{label(symbol)}: {ItemDeletionStatus.Name(answer)}")
     logger.info(
-        "schematic_ipc_delete_by_reference_succeeded",
+        "schematic_ipc_delete_by_reference",
         reference=reference,
-        symbols_asked=matched,
-        symbols_deleted=confirmed,
+        request=result["request"],
+        deleted=len(result["deleted"]),
+        refused=len(result["refused"]),
+        unconfirmed=len(result["unconfirmed"]),
     )
-    return (confirmed, 0)
+    return result
 
 
 _MANDATORY_FIELD_ATTRS = {
@@ -471,7 +478,7 @@ def route_schematic_update_property(
         inst = SchematicSymbolInstance()
         if any_item.Unpack(inst) and inst.reference_field.text.text == reference:
             matches.append(inst)
-    result: dict[str, Any] = {"updated": [], "refused": [], "unconfirmed": []}
+    result: dict[str, Any] = {"updated": [], "refused": [], "unconfirmed": [], "request": ""}
     if not matches:
         return result
     units = [m.unit.unit or 1 for m in matches]
@@ -506,6 +513,7 @@ def route_schematic_update_property(
         update.items.append(packed)
 
     response = client.send(update, UpdateItemsResponse)
+    result["request"] = ItemRequestStatus.Name(response.status)
     by_id: dict[str, Any] = {}
     for item_result in response.updated_items:
         echoed = SchematicSymbolInstance()

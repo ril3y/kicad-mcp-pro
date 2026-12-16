@@ -248,6 +248,7 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
         yield board
 
     monkeypatch.setattr(pcb_models, "get_board", lambda: board)
+    monkeypatch.setattr("kicad_mcp.connection.open_board_relation", lambda: "same")
     monkeypatch.setattr(pcb_models, "board_transaction", transaction)
     file_before = (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8")
     server = build_server("full")
@@ -361,7 +362,10 @@ def test_report_names_the_folder_and_suggests_a_remap_when_it_is_already_set(
     text = lines(list(missing))
 
     assert "not where KiCad looks: 1 model file(s), 3 reference(s)" in text
-    assert f"KICAD9_3DMODEL_DIR = {installs['bundled']}  (1 file(s), 3 reference(s))" in text
+    assert (
+        f"Set KICAD9_3DMODEL_DIR = {installs['bundled']} in Preferences > Configure Paths "
+        "(1 file(s), 3 reference(s)); every path under it is then found."
+    ) in text
     assert 'old_prefix="${KICAD9_3DMODEL_DIR}", new_prefix="${KICAD11_3DMODEL_DIR}"' in text
     assert "Still not found on this machine: 1 model file(s), 1 reference(s)" in text
     assert "${KIPRJMOD}/libs/gone.step  (1)" in text
@@ -370,14 +374,20 @@ def test_report_names_the_folder_and_suggests_a_remap_when_it_is_already_set(
     # is suggested.
     missing["${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"] = 2
     split = lines(list(missing))
-    assert "(2 file(s), 5 reference(s); 1 other folder(s) also used)" in split
-    assert "pcb_remap_3d_models(" not in split
+    # Nor is one Preferences setting, which cannot serve two folders.
+    assert "${KICAD9_3DMODEL_DIR} paths (2 file(s), 5 reference(s)) are in: " in split
+    assert "No single setting covers them all" in split
+    assert "Set KICAD9_3DMODEL_DIR" not in split
+    assert 'new_prefix="${KICAD11_3DMODEL_DIR}")' not in split
     del missing["${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"]
 
     # Codex: a KICAD9 link that works today but is missing from the KICAD11 folder
     # would break, so no remap is suggested either.
     working = "${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"
-    assert "pcb_remap_3d_models(" not in lines([*missing, working])
+    kept = lines([*missing, working])
+    assert "pcb_remap_3d_models(" not in kept
+    # Setting KICAD9 to the bundled folder would break that link the same way.
+    assert "Set KICAD9_3DMODEL_DIR" not in kept
 
 
 def test_report_asks_for_the_setting_when_no_variable_points_at_the_folder(
@@ -391,7 +401,10 @@ def test_report_asks_for_the_setting_when_no_variable_points_at_the_folder(
     text = "\n".join(
         pcb_models._unresolved_lines(missing, pcb_models._located(missing, installs["cli"]), {})
     )
-    assert f"KICAD9_3DMODEL_DIR = {installs['checkout']}  (1 file(s), 4 reference(s))" in text
+    assert (
+        f"Set KICAD9_3DMODEL_DIR = {installs['checkout']} in Preferences > Configure Paths "
+        "(1 file(s), 4 reference(s))"
+    ) in text
     assert "Preferences > Configure Paths" in text
     assert "pcb_remap_3d_models(" not in text
     assert "Still not found" not in text

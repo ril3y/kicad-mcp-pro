@@ -66,17 +66,37 @@ def _target_board(pcb_path: str) -> Path:
 
 
 def _open_board_for(path: Path) -> Any | None:  # noqa: ANN401 - kipy Board
-    """The board open in KiCad if it is ``path`` (matched by file name), else None."""
-    try:
-        board = get_board()
-        name = str(board.name)
-    except (KiCadConnectionError, OSError) as exc:
-        logger.debug("board_not_open", error=str(exc))
-        return None
-    except Exception as exc:  # noqa: BLE001 - an unreadable name is not a match
-        logger.debug("board_name_unavailable", error=str(exc))
-        return None
-    return board if Path(name).name == path.name else None
+    """The board open in KiCad if it is ``path``, else None (the file may be edited).
+
+    Raises ``ValueError`` when KiCad has a board open that cannot be told apart from
+    the configured one, or when ``path`` is locked by a KiCad that is not the one this
+    server talks to: editing the file then could be undone by KiCad's next save.
+    """
+    from ..connection import open_board_relation
+    from ..ipc.project_match import lock_file
+
+    relation = open_board_relation()
+    if relation == "unknown":
+        raise ValueError(
+            "KiCad has a board open that cannot be told apart from the configured one; "
+            "close it or call kicad_set_project() for it."
+        )
+    if relation in ("same", "unconfigured"):
+        try:
+            board = get_board()
+            if Path(str(board.name)).name == path.name:
+                return board
+        except (KiCadConnectionError, OSError) as exc:
+            logger.debug("board_not_open", error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - an unreadable name is not a match
+            logger.debug("board_name_unavailable", error=str(exc))
+    if lock_file(path).exists():
+        raise ValueError(
+            f"{path.name} is open in a KiCad this server cannot edit through (its lock file "
+            f"{lock_file(path).name} exists). Close it there, or open it as the configured "
+            "board."
+        )
+    return None
 
 
 def _live_models(board: Any) -> tuple[list[Any], list[_Model]]:  # noqa: ANN401
@@ -167,6 +187,13 @@ def _remap_keeps_everything(
     return True
 
 
+def _setting_keeps_everything(variable: str, folder: Path, paths: Iterable[str]) -> bool:
+    """Whether setting ``variable`` to ``folder`` would make every path under it resolve."""
+    prefix = f"${{{variable}}}/"
+    under = [path[len(prefix) :] for path in paths if path.startswith(prefix)]
+    return bool(under) and all((folder / rest).is_file() for rest in under)
+
+
 def _unresolved_lines(
     missing: Counter[str],
     located: dict[str, tuple[Path, Path]] | None = None,
@@ -194,21 +221,30 @@ def _unresolved_lines(
             refs[variable] += missing[path]
         lines.append(
             f"On this machine, but not where KiCad looks: {len(located)} model file(s), "
-            f"{sum(missing[path] for path in located)} reference(s). KiCad shows them once "
-            "these are set in Preferences > Configure Paths (or remap the paths to a "
-            "variable that is set):"
+            f"{sum(missing[path] for path in located)} reference(s)."
         )
+        every_path = list(board_paths) or list(missing)
         remaps: list[tuple[str, str]] = []
         for variable in sorted(found):
-            library, _files = found[variable].most_common(1)[0]
-            others = len(found[variable]) - 1
-            more = f"; {others} other folder(s) also used" if others else ""
-            lines.append(
-                f"  {variable} = {library}  ({sum(found[variable].values())} file(s), "
-                f"{refs[variable]} reference(s){more})"
-            )
+            folders = found[variable]
+            library, _files = folders.most_common(1)[0]
+            totals = f"{sum(folders.values())} file(s), {refs[variable]} reference(s)"
+            if len(folders) == 1 and _setting_keeps_everything(variable, library, every_path):
+                lines.append(
+                    f"  Set {variable} = {library} in Preferences > Configure Paths "
+                    f"({totals}); every path under it is then found."
+                )
+            else:
+                # One setting cannot serve several folders, and it would move paths that
+                # work today, so only say where the files are.
+                lines.append(
+                    f"  ${{{variable}}} paths ({totals}) are in: "
+                    + ", ".join(str(folder) for folder, _n in folders.most_common())
+                    + ". No single setting covers them all; remap paths one folder at a "
+                    "time with pcb_remap_3d_models, or set the model path per footprint."
+                )
             # Only when every file is in that one folder would the remap find them all.
-            already = None if others else _set_variable_for(library, defined or {})
+            already = None if len(folders) > 1 else _set_variable_for(library, defined or {})
             if (
                 already
                 and already != variable

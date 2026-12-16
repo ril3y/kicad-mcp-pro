@@ -354,6 +354,39 @@ def _has_open_schematic(kicad_factory: _KiCadFactory | None = None) -> bool:
     return bool(docs)
 
 
+def schematic_may_be_open(kicad_factory: _KiCadFactory | None = None) -> bool:
+    """False only when KiCad is known to have no schematic open.
+
+    That is when nothing answers on its socket, or when it answers that no schematic
+    is open. A KiCad that answers with an error, or not at all after connecting, may
+    still have the schematic open, so a file edit then could be undone by its next
+    save.
+    """
+    from ._master_client import ConnectionError as IPCConnectionError
+    from ._master_client import MasterKiCadClient
+
+    factory: _KiCadFactory = kicad_factory or MasterKiCadClient
+    try:
+        from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+            GetOpenDocuments,
+            GetOpenDocumentsResponse,
+        )
+        from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+
+        command = GetOpenDocuments()
+        command.type = DocumentType.DOCTYPE_SCHEMATIC
+        response = factory().send(command, GetOpenDocumentsResponse)
+    except IPCConnectionError as exc:
+        if str(exc).startswith("Failed to connect"):
+            return False
+        logger.info("schematic_open_probe_unanswered", error=str(exc))
+        return True
+    except Exception as exc:  # noqa: BLE001 - an error answer is not "closed"
+        logger.info("schematic_open_probe_failed", error_type=type(exc).__name__)
+        return True
+    return bool(list(response.documents))
+
+
 def check_ipc_gate(
     *,
     kicad_factory: _KiCadFactory | None = None,

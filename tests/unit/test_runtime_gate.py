@@ -1311,7 +1311,7 @@ def test_route_delete_by_reference_happy_path_deletes_matching_symbol() -> None:
 
     result = route_schematic_delete_by_reference("R1", kicad_factory=lambda: client)
 
-    assert result == (1, 0)
+    assert result == {"deleted": ["R1"], "refused": [], "unconfirmed": [], "request": "IRS_OK"}
     delete_cmd = next(c for c, _ in client.sent if isinstance(c, DeleteItems))
     kiids_deleted = [k.value for k in delete_cmd.item_ids]
     assert kiids_deleted == ["kiid-r1"]
@@ -1334,7 +1334,7 @@ def test_route_delete_by_reference_no_match_returns_zero() -> None:
 
     result = route_schematic_delete_by_reference("R1", kicad_factory=lambda: client)
 
-    assert result == (0, 0)
+    assert result == {"deleted": [], "refused": [], "unconfirmed": [], "request": ""}
     sent_kinds = [type(c) for c, _ in client.sent]
     assert DeleteItems not in sent_kinds
 
@@ -1601,22 +1601,51 @@ def test_route_set_field_position_reports_item_rejection() -> None:
         )
 
 
-@pytest.mark.parametrize("listing_ok", [True, False])
-def test_route_delete_by_reference_stops_when_kicad_does_not_confirm(listing_ok: bool) -> None:
-    """A failed listing or an unconfirmed delete is a target error: no file fallback."""
-    from kicad_mcp.ipc.runtime_gate import SchematicTargetError
-
-    client = FakeClient(
+def _delete_client(symbols: list[Any], response: Any, *, listing_ok: bool = True) -> Any:  # noqa: ANN401
+    return FakeClient(
         responses_by_cmd={
             GetVersion: [_version_response("10.99.0-1059-g0895df3e3c")],
             GetOpenDocuments: [
                 _docs_response(["a.kicad_sch"]),
                 _docs_response(["a.kicad_sch"]),
             ],
-            GetItems: [_items_response_with([_symbol_instance("R1", "k1")], ok=listing_ok)],
-            DeleteItems: [_deletion_response([])],
+            GetItems: [_items_response_with(symbols, ok=listing_ok)],
+            DeleteItems: [response],
         }
     )
 
+
+def test_route_delete_by_reference_stops_when_the_listing_failed() -> None:
+    """A failed listing is a target error, so the tool cannot fall back to the file."""
+    from kicad_mcp.ipc.runtime_gate import SchematicTargetError
+
+    client = _delete_client(
+        [_symbol_instance("R1", "k1")], _deletion_response([]), listing_ok=False
+    )
     with pytest.raises(SchematicTargetError):
         route_schematic_delete_by_reference("R1", kicad_factory=lambda: client)
+
+
+def test_route_delete_by_reference_reports_each_unit_by_id() -> None:
+    """Codex: U1 A deleted and U1 B unanswered must not read as a clean delete. KiCad's
+    answers are matched to the ids asked for, so a stray or repeated id counts for none."""
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        ItemDeletionStatus,
+    )
+
+    unit_a, unit_b, unit_c = (_symbol_instance("U1", k) for k in ("ka", "kb", "kc"))
+    unit_a.unit.unit, unit_b.unit.unit, unit_c.unit.unit = 1, 2, 3
+    response = _deletion_response(["ka", "ka", "stray"])
+    refused = response.deleted_items.add()
+    refused.id.value = "kc"
+    refused.status = ItemDeletionStatus.IDS_IMMUTABLE
+    client = _delete_client([unit_a, unit_b, unit_c], response)
+
+    result = route_schematic_delete_by_reference("U1", kicad_factory=lambda: client)
+
+    assert result == {
+        "deleted": ["U1 unit 1"],
+        "refused": ["U1 unit 3: IDS_IMMUTABLE"],
+        "unconfirmed": ["U1 unit 2"],
+        "request": "IRS_OK",
+    }

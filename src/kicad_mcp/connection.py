@@ -13,7 +13,12 @@ from kipy.kicad import KiCad
 
 from . import kipy_compat
 from .config import get_config
-from .errors import KiCadBoardNotOpenError, KiCadMcpError, KiCadNotRunningError
+from .errors import (
+    KiCadBoardNotOpenError,
+    KiCadConnectionTimeoutError,
+    KiCadMcpError,
+    KiCadNotRunningError,
+)
 from .kicad.session import KiCadSession
 
 kipy_compat.install()
@@ -85,6 +90,55 @@ def get_board() -> Board:
     if refusal:
         raise KiCadConnectionError(refusal)
     return board
+
+
+def _shows_no_board_open(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what caused it) proves KiCad has no board open.
+
+    True when nothing answers on the socket or KiCad answers that no PCB is open. A
+    timeout or a busy KiCad proves nothing: it may be working on the board right now.
+    """
+    seen: BaseException | None = exc
+    while seen is not None:
+        text = str(seen)
+        if isinstance(seen, KiCadConnectionTimeoutError) or "busy" in text.casefold():
+            return False
+        # Exactly the session's "nothing answered" error: KiCadConnectionError and the
+        # timeout error subclass it but say nothing about whether a board is open.
+        if type(seen) is KiCadNotRunningError:
+            return True
+        if (
+            text.startswith(("Failed to connect", "Could not connect to KiCad IPC API. Make"))
+            or "no PCB is open" in text
+        ):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+def open_board_relation() -> str:
+    """How the board KiCad has open relates to the configured one.
+
+    "closed" when KiCad is not running or has no board open; otherwise
+    :func:`~kicad_mcp.ipc.project_match.document_relation`'s answer ("same",
+    "different", "unknown" or "unconfigured"). Only nothing answering on KiCad's socket,
+    or KiCad answering that no PCB is open, counts as closed: a busy, slow or failing
+    KiCad may still have the board open.
+    """
+    from .ipc.project_match import document_relation
+
+    try:
+        board = _open_board()
+    except (KiCadMcpError, OSError) as exc:
+        closed = _shows_no_board_open(exc)
+        logger.debug("open_board_relation", closed=closed, error=str(exc))
+        return "closed" if closed else "unknown"
+    try:
+        document = board.document
+    except AttributeError:
+        document = None
+    relation, _reason = document_relation(document, editor="PCB editor")
+    return relation
 
 
 def _open_board() -> Board:

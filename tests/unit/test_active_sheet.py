@@ -666,6 +666,7 @@ def test_update_property_reports_refused_units_separately(
         "updated": ["U1 unit 1"],
         "refused": ["U1 unit 2: bad field"],
         "unconfirmed": [],
+        "request": "IRS_OK",
     }
 
 
@@ -703,6 +704,7 @@ def test_update_property_reports_nothing_when_not_on_sheet(
         "updated": [],
         "refused": [],
         "unconfirmed": [],
+        "request": "",
     }
     assert client.updated == []
 
@@ -806,12 +808,12 @@ async def test_delete_symbol_never_edits_the_file_for_the_wrong_sheet(
     from kicad_mcp.server import build_server
     from tests.conftest import call_tool_text
 
-    def route(reference: str) -> tuple[int, int]:
+    def route(reference: str) -> dict[str, Any]:
         if failure == "target":
-            raise sch_gate.SchematicTargetError("KiCad did not confirm deleting R1")
+            raise sch_gate.SchematicTargetError("KiCad's listing of the sheet failed")
         if failure == "child_sheet_offline":
             raise sch_gate.SchematicIPCRequiredError("KiCad is not running")
-        return (0, 0)
+        return {"deleted": [], "refused": [], "unconfirmed": [], "request": ""}
 
     monkeypatch.setattr(runtime_gate, "route_schematic_delete_by_reference", route)
     writes: list[object] = []
@@ -827,3 +829,82 @@ async def test_delete_symbol_never_edits_the_file_for_the_wrong_sheet(
 
     assert writes == []
     assert "nothing deleted" in text.casefold() or "nothing was deleted" in text.casefold()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("probe", ["error_answer", "no_answer", "closed"])
+async def test_a_kicad_that_failed_the_live_checks_still_blocks_the_file_edit(
+    monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    """Codex: an old KiCad or a failed probe is not "offline"; it may hold the schematic."""
+    from kicad_mcp.ipc._master_client import ApiError
+    from kicad_mcp.ipc._master_client import ConnectionError as IPCConnectionError
+
+    def route(reference: str, field: str, value: str) -> dict[str, Any]:
+        raise sch_gate.SchematicIPCRequiredError("KiCad IPC version does not contain the fix")
+
+    file_edits, reloads = _tool_harness(monkeypatch, route)
+
+    class Probe:
+        def send(self, command: object, response_cls: type) -> object:
+            if probe == "error_answer":
+                raise ApiError("KiCad returned error: AS_UNHANDLED")
+            if probe == "no_answer":
+                raise IPCConnectionError("IPC exchange failed: timed out")
+            raise IPCConnectionError("Failed to connect to KiCad at ipc:///x: refused")
+
+    monkeypatch.setattr("kicad_mcp.ipc._master_client.MasterKiCadClient", Probe)
+    runtime_gate.set_active_sheet("/")
+    text = await _update("R1")
+
+    if probe == "closed":
+        assert file_edits == ["R1.Value"]
+    else:
+        assert file_edits == [] and reloads == []
+        assert "KiCad has the schematic open, but it cannot be edited live" in text
+
+
+@pytest.mark.anyio
+async def test_delete_symbol_reports_deleted_refused_and_unanswered_units(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    monkeypatch.setattr(
+        runtime_gate,
+        "route_schematic_delete_by_reference",
+        lambda reference: {
+            "deleted": ["U1 unit 1"],
+            "refused": ["U1 unit 3: IDS_IMMUTABLE"],
+            "unconfirmed": ["U1 unit 2"],
+            "request": "IRS_OK",
+        },
+    )
+    text = await call_tool_text(build_server("full"), "sch_delete_symbol", {"reference": "U1"})
+
+    assert "Deleted U1 unit 1 on sheet / via IPC." in text
+    assert "KiCad refused: U1 unit 3: IDS_IMMUTABLE" in text
+    assert "Not confirmed either way (check the sheet): U1 unit 2" in text
+    assert "Nothing deleted" not in text
+
+
+@pytest.mark.anyio
+async def test_update_properties_shows_a_failed_request_status_even_with_ok_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex: an IRS error around ISC_OK items read as an ordinary success."""
+
+    def route(reference: str, field: str, value: str) -> dict[str, Any]:
+        return {
+            "updated": ["R1"],
+            "refused": [],
+            "unconfirmed": [],
+            "request": "IRS_DOCUMENT_NOT_FOUND",
+        }
+
+    _tool_harness(monkeypatch, route)
+    text = await _update("R1")
+
+    assert "Updated Value on R1" in text
+    assert "KiCad answered IRS_DOCUMENT_NOT_FOUND for the request; check the sheet." in text

@@ -1760,3 +1760,43 @@ async def test_build_circuit_full_resistor(sample_project, mock_kicad) -> None:
     assert "Device:R" in content
     assert "R1" in content
     assert "NET_A" in content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("units", "refused"),
+    [(("(unit 1)", "(unit 1)"), True), (("", "(unit 1)"), True), (("(unit 1)", "(unit 2)"), False)],
+)
+async def test_schematic_update_properties_refuses_a_reference_shared_by_one_unit_in_the_file(
+    sample_project, mock_kicad, units: tuple[str, str], refused: bool
+) -> None:
+    """Codex: two R1 unit 1 symbols (a missing unit is unit 1) were both changed."""
+    _ = mock_kicad
+    symbols = "".join(
+        f'\t(symbol (lib_id "Device:R") (at {x} 50 0) {unit}\n'
+        '\t\t(property "Reference" "R1" (at 0 0 0))\n'
+        '\t\t(property "Value" "10k" (at 0 0 0))\n'
+        "\t)\n"
+        for x, unit in zip((50, 80), units, strict=True)
+    )
+    original = (
+        '(kicad_sch\n\t(version 20250316)\n\t(generator "pytest")\n'
+        '\t(uuid "00000000-0000-0000-0000-000000000000")\n\t(paper "A4")\n\t(lib_symbols)\n'
+        + symbols
+        + '\t(sheet_instances\n\t\t(path "/" (page "1"))\n\t)\n\t(embedded_fonts no)\n)\n'
+    )
+    (sample_project / "demo.kicad_sch").write_text(original, encoding="utf-8")
+
+    text = await call_tool_text(
+        build_server("schematic"),
+        "sch_update_properties",
+        {"reference": "R1", "field": "Value", "value": "22k"},
+    )
+
+    schematic = (sample_project / "demo.kicad_sch").read_text(encoding="utf-8")
+    if refused:
+        assert "same unit" in text
+        assert schematic == original
+    else:
+        assert "Updated R1.Value on 2 instance(s)." in text
+        assert schematic.count('(property "Value" "22k"') == 2

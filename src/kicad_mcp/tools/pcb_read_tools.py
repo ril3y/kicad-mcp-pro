@@ -32,7 +32,7 @@ from ..utils.ampacity import (
     ipc2221_current_capacity_a,
     recommended_fuse_rating_a,
 )
-from ..utils.arc_geometry import arc_bounds, arc_points
+from ..utils.arc_geometry import _circle, arc_bounds, arc_points
 from ..utils.board_tracks import segments_for_net
 from ..utils.cache import ttl_cache
 from ..utils.impedance import copper_thickness_mm, trace_impedance
@@ -76,7 +76,8 @@ def _mm(value_nm: float) -> str:
     return _mm_text(value_nm / 1_000_000)
 
 
-_ARC_STEP_MM = 0.05  # chord spacing when following an arc: area error well under 0.1%
+_ARC_STEP_MM = 0.05  # longest chord when following an arc
+_ARC_STEP_RAD = 0.02  # and at most this angle per chord: under 0.01% area error at any radius
 
 
 def _mm_text(value_mm: float) -> str:
@@ -95,7 +96,9 @@ def _ring_mm(polyline: Any) -> list[tuple[float, float]]:  # noqa: ANN401
         if node.HasField("arc"):
             arc = node.arc
             start, mid, end = (_nm_point(p) for p in (arc.start, arc.mid, arc.end))
-            points.extend(arc_points(start, mid, end, _ARC_STEP_MM))
+            circle = _circle(start, mid, end)
+            step = _ARC_STEP_MM if circle is None else min(_ARC_STEP_MM, circle[2] * _ARC_STEP_RAD)
+            points.extend(arc_points(start, mid, end, step))
         else:
             points.append(_nm_point(node.point))
     return points
