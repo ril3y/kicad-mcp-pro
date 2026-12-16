@@ -89,13 +89,25 @@ from ..utils.placement import (
 )
 from ..utils.sexpr import _extract_block, _sexpr_string
 from ..utils.units import _coord_nm, mm_to_nm, nm_to_mm
+from .board_file import (
+    FLOAT_PATTERN,
+    STRING_PATTERN,
+    _bbox_from_block,
+    _board_frame_mm,
+    _default_board_text,
+    _iter_blocks,
+    _normalize_board_content,
+    _parse_board_footprint_blocks,
+    _placement_boxes_overlap,
+)
 from .metadata import headless_compatible, requires_kicad_running
-from .schematic import parse_schematic_file
+from .schematic_transfer import (
+    _collect_schematic_components,
+    _export_schematic_net_map,
+)
+from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
 logger = structlog.get_logger(__name__)
-BOARD_FILE_VERSION = "20250216"
-STRING_PATTERN = r'"((?:\\.|[^"\\])*)"'
-FLOAT_PATTERN = r"-?\d+(?:\.\d+)?"
 PLACEMENT_MARGIN_MM = 1.27
 DECOUPLING_RULES: dict[str, dict[str, object]] = {
     "100n": {"max_dist_mm": 2.5, "prefer_side": "same"},
@@ -588,17 +600,6 @@ def _validate_board_text(content: str) -> None:
         raise ValueError("Refusing to write an invalid PCB file with unbalanced parentheses.")
 
 
-def _default_board_text() -> str:
-    return (
-        "(kicad_pcb\n"
-        f"\t(version {BOARD_FILE_VERSION})\n"
-        '\t(generator "kicad-mcp-pro")\n'
-        "\t(general)\n"
-        '\t(paper "A4")\n'
-        ")\n"
-    )
-
-
 def _get_pcb_file_for_sync() -> Path:
     cfg = get_config()
     if cfg.pcb_file is not None:
@@ -613,15 +614,6 @@ def _get_pcb_file_for_sync() -> Path:
     if not path.exists():
         path.write_text(_default_board_text(), encoding="utf-8")
     return path
-
-
-def _normalize_board_content(content: str) -> str:
-    stripped = content.strip()
-    if not stripped or stripped == "(kicad_pcb)":
-        return _default_board_text()
-    if "(version" not in content:
-        return _default_board_text()
-    return content
 
 
 def run_auto_refill_zones() -> str:
@@ -762,83 +754,6 @@ def _reload_board_after_file_sync() -> str:
         return "The PCB file was updated. Reload it manually in KiCad if needed."
 
 
-def _parse_root_at(block: str) -> tuple[float, float, int] | None:
-    for line in block.splitlines()[:12]:
-        match = re.match(
-            rf"\s*\(at\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})(?:\s+({FLOAT_PATTERN}))?\)",
-            line,
-        )
-        if match:
-            rotation = int(round(float(match.group(3) or "0")))
-            return float(match.group(1)), float(match.group(2)), rotation
-    return None
-
-
-def _iter_blocks(content: str, keyword: str) -> Iterable[str]:
-    cursor = 0
-    marker = f"({keyword}"
-    while cursor < len(content):
-        if content[cursor:].startswith(marker):
-            block, length = _extract_block(content, cursor)
-            if block:
-                yield block
-                cursor += length
-                continue
-        cursor += 1
-
-
-def _bbox_from_block(block: str) -> tuple[float, float]:
-    xs: list[float] = []
-    ys: list[float] = []
-
-    for rect in re.finditer(
-        rf"\(fp_rect\s+\(start\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)\s+\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)",
-        block,
-    ):
-        xs.extend([float(rect.group(1)), float(rect.group(3))])
-        ys.extend([float(rect.group(2)), float(rect.group(4))])
-
-    for line in re.finditer(
-        rf"\(fp_line\s+\(start\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)\s+\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)",
-        block,
-    ):
-        xs.extend([float(line.group(1)), float(line.group(3))])
-        ys.extend([float(line.group(2)), float(line.group(4))])
-
-    for circle in re.finditer(
-        rf"\(fp_circle\s+\(center\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)\s+\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)",
-        block,
-    ):
-        center_x = float(circle.group(1))
-        center_y = float(circle.group(2))
-        end_x = float(circle.group(3))
-        end_y = float(circle.group(4))
-        radius = math.hypot(end_x - center_x, end_y - center_y)
-        xs.extend([center_x - radius, center_x + radius])
-        ys.extend([center_y - radius, center_y + radius])
-
-    for pad_block in _iter_blocks(block, "pad"):
-        at_match = re.search(
-            rf"\(at\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})(?:\s+{FLOAT_PATTERN})?\)",
-            pad_block,
-        )
-        size_match = re.search(rf"\(size\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)", pad_block)
-        if at_match and size_match:
-            center_x = float(at_match.group(1))
-            center_y = float(at_match.group(2))
-            width = float(size_match.group(1))
-            height = float(size_match.group(2))
-            xs.extend([center_x - (width / 2), center_x + (width / 2)])
-            ys.extend([center_y - (height / 2), center_y + (height / 2)])
-
-    if not xs or not ys:
-        return 5.08, 5.08
-
-    width = max(max(xs) - min(xs), 1.0)
-    height = max(max(ys) - min(ys), 1.0)
-    return round(width, 4), round(height, 4)
-
-
 def _footprint_size_from_assignment(assignment: str) -> tuple[float, float]:
     library, footprint = _split_footprint_assignment(assignment)
     path = _footprint_file(library, footprint)
@@ -912,63 +827,6 @@ def _schematic_pad_net_summary(
     }
 
 
-def _footprint_net_names(block: str) -> list[str]:
-    names: set[str] = set()
-    for pad_block in _iter_blocks(block, "pad"):
-        match = re.search(rf"\(net(?:\s+\d+)?\s+{STRING_PATTERN}\)", pad_block)
-        if match is not None and match.group(1):
-            names.add(match.group(1))
-    return sorted(names)
-
-
-def _footprint_pad_net_map(block: str) -> dict[str, str]:
-    pad_map: dict[str, str] = {}
-    for pad_block in _iter_blocks(block, "pad"):
-        pad_match = re.match(rf"\(pad\s+{STRING_PATTERN}", pad_block.lstrip())
-        net_match = re.search(rf"\(net(?:\s+\d+)?\s+{STRING_PATTERN}\)", pad_block)
-        if pad_match is None or net_match is None:
-            continue
-        if not pad_match.group(1) or not net_match.group(1):
-            continue
-        pad_map[pad_match.group(1)] = net_match.group(1)
-    return pad_map
-
-
-def _parse_board_footprint_blocks(content: str) -> dict[str, dict[str, Any]]:
-    footprints: dict[str, dict[str, Any]] = {}
-    cursor = 0
-    while cursor < len(content):
-        if content[cursor:].startswith("(footprint"):
-            block, length = _extract_block(content, cursor)
-            if block:
-                ref_match = re.search(rf'\(property\s+"Reference"\s+{STRING_PATTERN}', block)
-                value_match = re.search(rf'\(property\s+"Value"\s+{STRING_PATTERN}', block)
-                name_match = re.match(rf"\(footprint\s+{STRING_PATTERN}", block.lstrip())
-                if ref_match and name_match:
-                    root_at = _parse_root_at(block)
-                    width_mm, height_mm = _bbox_from_block(block)
-                    layer_match = re.search(r'\(layer\s+"([^"]+)"\)', block)
-                    footprints[ref_match.group(1)] = {
-                        "name": name_match.group(1),
-                        "block": block,
-                        "start": cursor,
-                        "end": cursor + length,
-                        "value": value_match.group(1) if value_match else "",
-                        "x_mm": root_at[0] if root_at else None,
-                        "y_mm": root_at[1] if root_at else None,
-                        "rotation": root_at[2] if root_at else 0,
-                        "width_mm": width_mm,
-                        "height_mm": height_mm,
-                        "layer_name": layer_match.group(1) if layer_match else "F.Cu",
-                        "net_names": _footprint_net_names(block),
-                        "pad_nets": _footprint_pad_net_map(block),
-                    }
-                cursor += length
-                continue
-        cursor += 1
-    return footprints
-
-
 def _replace_root_at(block: str, *, x_mm: float, y_mm: float, rotation: int) -> str:
     lines = block.splitlines()
     for index, line in enumerate(lines[:20]):
@@ -999,45 +857,6 @@ def _collect_occupied_boxes(
         for reference, entry in footprints.items()
         if reference not in excluded and entry["x_mm"] is not None and entry["y_mm"] is not None
     ]
-
-
-def _edge_cuts_bounds(content: str) -> tuple[float, float, float, float] | None:
-    xs: list[float] = []
-    ys: list[float] = []
-    patterns = [
-        rf"\(gr_line\s+\(start\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)\s+\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\).*?\(layer\s+\"Edge\.Cuts\"\)",
-        rf"\(gr_rect\s+\(start\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)\s+\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\).*?\(layer\s+\"Edge\.Cuts\"\)",
-    ]
-    for pattern in patterns:
-        for match in re.finditer(pattern, content, flags=re.DOTALL):
-            xs.extend([float(match.group(1)), float(match.group(3))])
-            ys.extend([float(match.group(2)), float(match.group(4))])
-    if not xs or not ys:
-        return None
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _board_frame_mm(
-    content: str,
-    footprints: dict[str, dict[str, Any]],
-) -> tuple[float, float, float, float]:
-    if (outline := _edge_cuts_bounds(content)) is not None:
-        return outline
-
-    xs: list[float] = []
-    ys: list[float] = []
-    for entry in footprints.values():
-        if entry["x_mm"] is None or entry["y_mm"] is None:
-            continue
-        x_mm = float(entry["x_mm"])
-        y_mm = float(entry["y_mm"])
-        width_mm = float(entry["width_mm"])
-        height_mm = float(entry["height_mm"])
-        xs.extend([x_mm - (width_mm / 2), x_mm + (width_mm / 2)])
-        ys.extend([y_mm - (height_mm / 2), y_mm + (height_mm / 2)])
-    if xs and ys:
-        return min(xs) - 10.0, min(ys) - 10.0, max(xs) + 10.0, max(ys) + 10.0
-    return 0.0, 0.0, 100.0, 80.0
 
 
 def _guard_file_based_board_edit(operation: str, allow_open_board: bool) -> str | None:
@@ -1801,23 +1620,6 @@ def _render_board_footprint_block(
     return _inject_root_placement(block, x_mm=x_mm, y_mm=y_mm, rotation=rotation)
 
 
-def _placement_boxes_overlap(
-    x1_mm: float,
-    y1_mm: float,
-    width1_mm: float,
-    height1_mm: float,
-    x2_mm: float,
-    y2_mm: float,
-    width2_mm: float,
-    height2_mm: float,
-    margin_mm: float,
-) -> bool:
-    return (
-        abs(x1_mm - x2_mm) < ((width1_mm + width2_mm) / 2) + margin_mm
-        and abs(y1_mm - y2_mm) < ((height1_mm + height2_mm) / 2) + margin_mm
-    )
-
-
 def _find_open_position(
     seed_x_mm: float,
     seed_y_mm: float,
@@ -1879,110 +1681,6 @@ def _find_open_position(
                 return candidate_x_mm, candidate_y_mm
 
     return snapped_seed
-
-
-def _export_schematic_net_map() -> tuple[dict[tuple[str, str], str], str]:
-    cfg = get_config()
-    if cfg.sch_file is None or not cfg.sch_file.exists():
-        return {}, "No schematic file is configured, so pad net names were skipped."
-    if not cfg.kicad_cli.exists():
-        return {}, "kicad-cli is unavailable, so pad net names were skipped."
-
-    out_file = cfg.ensure_output_dir() / "pcb_sync.net"
-    variants = [
-        ["sch", "export", "netlist", "--output", str(out_file), str(cfg.sch_file)],
-        ["sch", "export", "netlist", "--input", str(cfg.sch_file), "--output", str(out_file)],
-    ]
-    last_stderr = "unknown error"
-    for variant in variants:
-        try:
-            result = subprocess.run(
-                [str(cfg.kicad_cli), *variant],
-                capture_output=True,
-                text=True,
-                timeout=cfg.cli_timeout,
-                check=False,
-            )
-        except OSError as exc:
-            return {}, f"Netlist export failed, so pad net names were skipped: {exc}"
-        if result.returncode == 0 and out_file.exists():
-            content = out_file.read_text(encoding="utf-8", errors="ignore")
-            return _parse_netlist_text(content), ""
-        last_stderr = result.stderr.strip() or last_stderr
-    return {}, f"Netlist export failed, so pad net names were skipped: {last_stderr}"
-
-
-def _parse_netlist_text(content: str) -> dict[tuple[str, str], str]:
-    net_map: dict[tuple[str, str], str] = {}
-    cursor = 0
-    while cursor < len(content):
-        if content[cursor : cursor + 4] == "(net" and (
-            cursor + 4 == len(content) or content[cursor + 4].isspace()
-        ):
-            block, length = _extract_block(content, cursor)
-            if block:
-                name_match = re.search(rf"\(name\s+{STRING_PATTERN}\)", block)
-                if name_match is not None:
-                    net_name = name_match.group(1)
-                    for node in re.finditer(
-                        rf"\(node\s+\(ref\s+{STRING_PATTERN}\)\s+\(pin\s+{STRING_PATTERN}\)",
-                        block,
-                    ):
-                        net_map[(node.group(1), node.group(2))] = net_name
-                cursor += length
-                continue
-        cursor += 1
-    return net_map
-
-
-def _collect_schematic_components() -> tuple[list[dict[str, Any]], list[str]]:
-    cfg = get_config()
-    if cfg.sch_file is None or not cfg.sch_file.exists():
-        raise ValueError(
-            "No schematic file is configured. Call kicad_set_project() or set KICAD_MCP_SCH_FILE."
-        )
-
-    data = parse_schematic_file(cfg.sch_file)
-    grouped: dict[str, dict[str, Any]] = {}
-    issues: list[str] = []
-    for symbol in data["symbols"]:
-        reference = str(symbol["reference"])
-        component = grouped.setdefault(
-            reference,
-            {
-                "reference": reference,
-                "value": str(symbol["value"]),
-                "footprints": set(),
-                "positions": [],
-                "rotations": [],
-            },
-        )
-        footprint = str(symbol["footprint"]).strip()
-        if footprint:
-            component["footprints"].add(footprint)
-        component["positions"].append((float(symbol["x"]), float(symbol["y"])))
-        component["rotations"].append(int(symbol["rotation"]))
-
-    components: list[dict[str, Any]] = []
-    for reference, component in grouped.items():
-        footprints = cast(set[str], component["footprints"])
-        if len(footprints) > 1:
-            footprint_list = ", ".join(sorted(footprints))
-            issues.append(f"{reference} has conflicting footprint assignments: {footprint_list}")
-            continue
-        positions = cast(list[tuple[float, float]], component["positions"])
-        rotations = cast(list[int], component["rotations"])
-        components.append(
-            {
-                "reference": reference,
-                "value": str(component["value"]),
-                "footprint": next(iter(footprints), ""),
-                "x": sum(position[0] for position in positions) / len(positions),
-                "y": sum(position[1] for position in positions) / len(positions),
-                "rotation": rotations[0] if rotations else 0,
-            }
-        )
-    return components, issues
 
 
 def _pcb_sync_gate_failures(*, force: bool = False) -> list[str]:
