@@ -1177,8 +1177,11 @@ def test_route_save_raises_when_no_schematic_open() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _items_response_with(items: list[Any]) -> GetItemsResponse:
+def _items_response_with(items: list[Any], *, ok: bool = True) -> GetItemsResponse:
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
     response = GetItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK if ok else ItemRequestStatus.IRS_DOCUMENT_NOT_FOUND
     for item in items:
         any_item = MasterAny()
         any_item.Pack(item)
@@ -1260,6 +1263,23 @@ def test_route_clear_all_counts_per_type_and_dispatches_delete() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _deletion_response(confirmed: list[str]) -> Any:  # noqa: ANN401
+    """A DeleteItemsResponse confirming ``confirmed``, as KiCad answers."""
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    response = DeleteItemsResponse()
+    response.status = ItemRequestStatus.IRS_OK
+    for kiid in confirmed:
+        result = response.deleted_items.add()
+        result.id.value = kiid
+        result.status = ItemDeletionStatus.IDS_OK
+    return response
+
+
 def _symbol_instance(reference: str, kiid: str) -> SchematicSymbolInstance:
     inst = SchematicSymbolInstance()
     inst.id.value = kiid
@@ -1285,6 +1305,7 @@ def test_route_delete_by_reference_happy_path_deletes_matching_symbol() -> None:
                 _docs_response(["a.kicad_sch"]),
             ],
             GetItems: [_items_response_with([target, other])],
+            DeleteItems: [_deletion_response(["kiid-r1"])],
         }
     )
 
@@ -1578,3 +1599,24 @@ def test_route_set_field_position_reports_item_rejection() -> None:
         route_schematic_set_field_position(
             "R71", "Value", hidden=True, kicad_factory=lambda: client
         )
+
+
+@pytest.mark.parametrize("listing_ok", [True, False])
+def test_route_delete_by_reference_stops_when_kicad_does_not_confirm(listing_ok: bool) -> None:
+    """A failed listing or an unconfirmed delete is a target error: no file fallback."""
+    from kicad_mcp.ipc.runtime_gate import SchematicTargetError
+
+    client = FakeClient(
+        responses_by_cmd={
+            GetVersion: [_version_response("10.99.0-1059-g0895df3e3c")],
+            GetOpenDocuments: [
+                _docs_response(["a.kicad_sch"]),
+                _docs_response(["a.kicad_sch"]),
+            ],
+            GetItems: [_items_response_with([_symbol_instance("R1", "k1")], ok=listing_ok)],
+            DeleteItems: [_deletion_response([])],
+        }
+    )
+
+    with pytest.raises(SchematicTargetError):
+        route_schematic_delete_by_reference("R1", kicad_factory=lambda: client)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentSpecifier, DocumentType
@@ -542,10 +544,11 @@ def test_delete_items_removes_stacked_global_labels_only_when_asked(
 
 
 class _SymbolsClient(_HierarchyClient):
-    """Serves placed symbols to GetItems and records what UpdateItems receives."""
+    """Serves placed symbols to GetItems and answers UpdateItems per item, as KiCad does."""
 
-    def __init__(self, symbols: list[object]) -> None:
+    def __init__(self, symbols: list[object], refuse: set[str] | None = None) -> None:
         self.symbols = symbols
+        self.refuse = refuse or set()
         self.updated: list[object] = []
 
     def send(self, command: object, response_cls: type) -> object:
@@ -570,6 +573,7 @@ class _SymbolsClient(_HierarchyClient):
             return reply
         if name == "GetItems":
             reply = GetItemsResponse()
+            reply.status = ItemRequestStatus.IRS_OK
             for symbol in self.symbols:
                 packed = MasterAny()
                 packed.Pack(symbol)
@@ -578,11 +582,17 @@ class _SymbolsClient(_HierarchyClient):
         assert name == "UpdateItems"
         update = UpdateItemsResponse()
         update.status = ItemRequestStatus.IRS_OK
-        for packed in command.items:  # type: ignore[attr-defined]
+        for packed in reversed(command.items):  # type: ignore[attr-defined]
             symbol = SchematicSymbolInstance()
             assert packed.Unpack(symbol)
-            self.updated.append(symbol)
-            update.updated_items.add().status.code = ItemStatusCode.ISC_OK
+            result = update.updated_items.add()
+            result.item.CopyFrom(packed)
+            if symbol.id.value in self.refuse:
+                result.status.code = ItemStatusCode.ISC_INVALID_DATA
+                result.status.error_message = "bad field"
+            else:
+                self.updated.append(symbol)
+                result.status.code = ItemStatusCode.ISC_OK
         return update
 
 
@@ -604,95 +614,216 @@ def _symbol(kiid: str, reference: str, unit: int = 0) -> object:
     return symbol
 
 
+def _route(client: _SymbolsClient, reference: str, field: str, value: str) -> dict[str, Any]:
+    return runtime_gate.route_schematic_update_property(
+        reference, field, value, kicad_factory=lambda: client
+    )
+
+
 def test_update_property_sets_builtin_and_user_fields_over_ipc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _SymbolsClient([_symbol("r1", "R1"), _symbol("r2", "R2")])
     monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
-    assert (
-        runtime_gate.route_schematic_update_property(
-            "R1", "lcsc part", "C2930027", kicad_factory=lambda: client
-        )
-        == 1
-    )
-    assert (
-        runtime_gate.route_schematic_update_property(
-            "R1", "Description", "FRC0603J103TS", kicad_factory=lambda: client
-        )
-        == 1
-    )
+    assert _route(client, "R1", "LCSC Part", "C2930027")["updated"] == ["R1"]
+    assert _route(client, "R1", "description", "FRC0603J103TS")["updated"] == ["R1"]
 
     first, second = client.updated
-    assert [f.text.text for f in first.user_fields] == ["C2930027"]  # existing field, any case
-    assert second.description_field.text.text == "FRC0603J103TS"
+    assert [f.text.text for f in first.user_fields] == ["C2930027"]  # the existing field
+    assert second.description_field.text.text == "FRC0603J103TS"  # built-ins: any case
     assert all(s.id.value == "r1" for s in client.updated)  # R2 untouched
     assert not any(s.HasField("definition") for s in client.updated)  # pins stay KiCad's
 
 
-def test_update_property_adds_a_missing_field_hidden_on_every_unit(
+def test_update_property_adds_a_missing_user_field_hidden_on_every_unit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _SymbolsClient([_symbol("u1a", "U1", unit=1), _symbol("u1b", "U1", unit=2)])
     monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
-    units = runtime_gate.route_schematic_update_property(
-        "U1", "MPN", "TPS62130", kicad_factory=lambda: client
-    )
+    # User fields match their exact name, as on disk: "lcsc part" is a new field.
+    done = _route(client, "U1", "lcsc part", "C9")
 
-    assert units == 2
+    assert done["updated"] == ["U1 unit 1", "U1 unit 2"]  # matched by id, not order
     for symbol in client.updated:
         added = symbol.user_fields[-1]
-        assert (added.name, added.text.text, added.visible) == ("MPN", "TPS62130", False)
+        assert (added.name, added.text.text, added.visible) == ("lcsc part", "C9", False)
         assert added.text.position == symbol.position
 
 
-def test_update_property_reports_zero_and_sends_nothing_when_not_on_sheet(
+def test_update_property_reports_refused_units_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _SymbolsClient(
+        [_symbol("u1a", "U1", unit=1), _symbol("u1b", "U1", unit=2)], refuse={"u1b"}
+    )
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    done = _route(client, "U1", "Value", "TPS62130")
+
+    assert done == {
+        "updated": ["U1 unit 1"],
+        "refused": ["U1 unit 2: bad field"],
+        "unconfirmed": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("symbols", "reference", "field", "message"),
+    [
+        ([("a", "R?", 0), ("b", "R?", 0)], "R?", "Value", "not annotated"),
+        ([("a", "R1", 1), ("b", "R1", 1)], "R1", "Value", "same unit"),
+        ([("a", "U1", 1)], "U1", "Reference", "Reference cannot be changed"),
+        ([("a", "R1", 0)], "R1", "  ", "field name is empty"),
+    ],
+)
+def test_update_property_refuses_ambiguous_requests_and_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    symbols: list[tuple[str, str, int]],
+    reference: str,
+    field: str,
+    message: str,
+) -> None:
+    client = _SymbolsClient([_symbol(k, r, unit=u) for k, r, u in symbols])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    with pytest.raises(ValueError, match=message):
+        _route(client, reference, field, "x")
+    assert client.updated == []
+
+
+def test_update_property_reports_nothing_when_not_on_sheet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _SymbolsClient([_symbol("r2", "R2")])
     monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
 
-    assert (
-        runtime_gate.route_schematic_update_property(
-            "R1", "Value", "4k7", kicad_factory=lambda: client
-        )
-        == 0
-    )
+    assert _route(client, "R1", "Value", "4k7") == {
+        "updated": [],
+        "refused": [],
+        "unconfirmed": [],
+    }
     assert client.updated == []
 
 
-@pytest.mark.anyio
-async def test_update_properties_tool_prefers_ipc_and_falls_back_to_the_file(
+def _tool_harness(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    route: Any,  # noqa: ANN401
+) -> tuple[list[str], list[str]]:
+    """Patch the route; record file edits and reloads the tool makes."""
+    monkeypatch.setattr(runtime_gate, "route_schematic_update_property", route)
+    file_edits: list[str] = []
+    reloads: list[str] = []
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_edit_tools.update_symbol_property",
+        lambda reference, field, value: file_edits.append(f"{reference}.{field}") or "file",
+    )
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_edit_tools._reload_schematic",
+        lambda: reloads.append("reload") or "reloaded",
+    )
+    return file_edits, reloads
+
+
+async def _update(reference: str, field: str = "Value", value: str = "4k7") -> str:
     from kicad_mcp.server import build_server
     from tests.conftest import call_tool_text
 
+    return await call_tool_text(
+        build_server("full"),
+        "sch_update_properties",
+        {"reference": reference, "field": field, "value": value},
+    )
+
+
+@pytest.mark.anyio
+async def test_update_properties_tool_uses_ipc_and_canonical_builtin_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[str, str, str]] = []
 
-    def fake_route(reference: str, field: str, value: str) -> int:
+    def route(reference: str, field: str, value: str) -> dict[str, Any]:
         calls.append((reference, field, value))
-        return 1 if reference == "R1" else 0
+        return {"updated": [reference], "refused": [], "unconfirmed": []}
 
-    monkeypatch.setattr(runtime_gate, "route_schematic_update_property", fake_route)
-    file_edits: list[str] = []
+    file_edits, reloads = _tool_harness(monkeypatch, route)
+    text = await _update("R1", field="value")
+    assert "Updated Value on R1 on sheet / via IPC" in text
+    assert calls == [("R1", "Value", "4k7")] and file_edits == [] and reloads == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["target", "not_on_sheet", "ambiguous"])
+async def test_update_properties_tool_never_falls_back_when_kicad_is_up(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Another project open, a wrong sheet, or an ambiguous reference: stop, no file edit."""
+
+    def route(reference: str, field: str, value: str) -> dict[str, Any]:
+        if failure == "target":
+            raise sch_gate.SchematicTargetError("another project is open")
+        if failure == "ambiguous":
+            raise ValueError("R1 names 2 symbols with the same unit")
+        return {"updated": [], "refused": [], "unconfirmed": []}
+
+    file_edits, reloads = _tool_harness(monkeypatch, route)
+    runtime_gate.set_active_sheet("/Power 3V3/") if failure == "not_on_sheet" else None
+    try:
+        text = await _update("R1")
+    finally:
+        runtime_gate.set_active_sheet("")
+    assert file_edits == [] and reloads == []
+    assert "nothing was changed" in text.casefold()
+
+
+@pytest.mark.anyio
+async def test_update_properties_tool_edits_the_root_file_only_when_kicad_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def route(reference: str, field: str, value: str) -> dict[str, Any]:
+        raise sch_gate.SchematicIPCRequiredError("KiCad is not running")
+
+    file_edits, reloads = _tool_harness(monkeypatch, route)
+    assert await _update("R9") == "file\nreloaded"
+    assert file_edits == ["R9.Value"] and reloads == ["reload"]
+
+    file_edits.clear()
+    runtime_gate.set_active_sheet("/Power 3V3/")
+    try:
+        text = await _update("R9")
+    finally:
+        runtime_gate.set_active_sheet("")
+    assert "only be edited on the root sheet" in text and file_edits == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["target", "not_on_sheet", "child_sheet_offline"])
+async def test_delete_symbol_never_edits_the_file_for_the_wrong_sheet(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Codex: with /Child/ active, a refusal or a miss must not delete R1 from the root file."""
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    def route(reference: str) -> tuple[int, int]:
+        if failure == "target":
+            raise sch_gate.SchematicTargetError("KiCad did not confirm deleting R1")
+        if failure == "child_sheet_offline":
+            raise sch_gate.SchematicIPCRequiredError("KiCad is not running")
+        return (0, 0)
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_delete_by_reference", route)
+    writes: list[object] = []
+    monkeypatch.setattr("kicad_mcp.tools.schematic_edit_tools.transactional_write", writes.append)
     monkeypatch.setattr(
-        "kicad_mcp.tools.schematic_edit_tools.update_symbol_property",
-        lambda reference, field, value: file_edits.append(reference) or f"file {reference}",
+        "kicad_mcp.tools.schematic_edit_tools._reload_schematic", lambda: writes.append("reload")
     )
-    monkeypatch.setattr(
-        "kicad_mcp.tools.schematic_edit_tools._reload_schematic", lambda: "reloaded"
-    )
-    server = build_server("full")
+    runtime_gate.set_active_sheet("/Power 3V3/")
+    try:
+        text = await call_tool_text(build_server("full"), "sch_delete_symbol", {"reference": "R1"})
+    finally:
+        runtime_gate.set_active_sheet("")
 
-    live = await call_tool_text(
-        server, "sch_update_properties", {"reference": "R1", "field": "Value", "value": "4k7"}
-    )
-    assert "on 1 unit(s)" in live and "via IPC" in live and file_edits == []
-
-    on_disk = await call_tool_text(
-        server, "sch_update_properties", {"reference": "R9", "field": "Value", "value": "1k"}
-    )
-    assert on_disk == "file R9\nreloaded" and file_edits == ["R9"]
-    assert calls == [("R1", "Value", "4k7"), ("R9", "Value", "1k")]
+    assert writes == []
+    assert "nothing deleted" in text.casefold() or "nothing was deleted" in text.casefold()

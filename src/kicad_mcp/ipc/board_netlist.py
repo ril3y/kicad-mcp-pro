@@ -68,7 +68,7 @@ def route_board_import_netlist(
 
     from .project_match import other_project_open
 
-    refusal = other_project_open(docs[0].project.path, editor="PCB editor")
+    refusal = other_project_open(docs[0], editor="PCB editor")
     if refusal:
         raise SchematicIPCRequiredError(refusal)
 

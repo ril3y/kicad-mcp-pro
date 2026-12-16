@@ -289,6 +289,13 @@ async def test_pcb_and_routing_surface(
     assert "ratsnest" in ratsnest.lower()
     assert "(rules)" in rules
 
+    from kipy.proto.common.types.base_types_pb2 import DocumentSpecifier
+
+    # A real message naming the test project, as kipy's Board gives.
+    mock_board.document = DocumentSpecifier()
+    mock_board.document.board_filename = "demo.kicad_pcb"
+    mock_board.document.project.name = "demo"
+    mock_board.document.project.path = f"{sample_project}/"
     add_results = [
         await call_tool_text(
             server,
@@ -372,7 +379,8 @@ async def test_pcb_and_routing_surface(
     assert any("successfully" in result.lower() for result in add_results)
     assert any("route from" in result.lower() for result in add_results)
     assert mock_board.create_items.called
-    assert mock_board.remove_items_by_id.called
+    delete_command = mock_board.client.send.call_args_list[0].args[0]
+    assert [kiid.value for kiid in delete_command.item_ids] == ["abc-def"]
     assert mock_board.save.called
     assert mock_board.refill_zones.called
 

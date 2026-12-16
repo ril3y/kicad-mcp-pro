@@ -67,9 +67,15 @@ class _StubConfig:
 
 
 def _patch_no_configured_project(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the helper see ``config.sch_file is None`` so it falls back to
-    ``documents[0]`` — the pre-multi-project compat path."""
+    """Make the helper see ``config.sch_file is None``: nothing may be reverted."""
     monkeypatch.setattr(schematic_module, "get_config", lambda: _StubConfig(sch_file=None))
+
+
+def _patch_configured_project(monkeypatch: pytest.MonkeyPatch, folder: Path) -> Any:
+    """Configure ``folder/board.kicad_sch``; return a matching open document."""
+    sch_file = folder / "board.kicad_sch"
+    monkeypatch.setattr(schematic_module, "get_config", lambda: _StubConfig(sch_file=sch_file))
+    return _make_schematic_doc(project_name="board", project_path=f"{folder}/")
 
 
 def _make_schematic_doc(project_name: str = "", project_path: str = "") -> Any:
@@ -115,10 +121,10 @@ def test_returns_saved_no_doc_when_no_schematic_is_open(
 
 
 def test_returns_saved_refresh_failed_when_send_raises(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _patch_no_configured_project(monkeypatch)
-    stub = _StubKiCad(documents=[_make_schematic_doc()], send_exc=ConnectionError("boom"))
+    doc = _patch_configured_project(monkeypatch, tmp_path)
+    stub = _StubKiCad(documents=[doc], send_exc=ConnectionError("boom"))
     monkeypatch.setattr(schematic_module, "get_kicad", lambda: stub)
 
     result = _reload_schematic_via_ipc()
@@ -147,14 +153,14 @@ def test_returns_saved_refresh_failed_when_get_open_documents_raises(
 
 
 def test_returns_saved_refreshed_and_sends_revert_command(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from google.protobuf.empty_pb2 import Empty  # type: ignore[import-untyped]
     from kipy.proto.common.commands import editor_commands_pb2
     from kipy.proto.common.types.base_types_pb2 import DocumentType
 
-    _patch_no_configured_project(monkeypatch)
-    stub = _StubKiCad(documents=[_make_schematic_doc()])
+    doc = _patch_configured_project(monkeypatch, tmp_path)
+    stub = _StubKiCad(documents=[doc])
     monkeypatch.setattr(schematic_module, "get_kicad", lambda: stub)
 
     result = _reload_schematic_via_ipc()
@@ -253,16 +259,34 @@ def test_returns_saved_ipc_client_missing_when_proto_imports_unavailable(
     assert result.startswith("Saved. KiCad IPC client (kipy) is unavailable")
 
 
-def test_pick_matching_schematic_document_falls_back_to_documents_zero_without_config() -> None:
-    # Unit test for the picker in isolation: with no configured sch_file
-    # we keep the legacy ``documents[0]`` behavior so we don't break the
-    # single-project workflow that PR-d9717b5 originally fixed.
+def test_pick_matching_schematic_document_refuses_without_config() -> None:
+    # With no configured sch_file (a board-only project) nothing tells an
+    # unrelated open schematic apart from ours, and reverting it would lose its
+    # unsaved work, so nothing is picked.
     docs = [_make_schematic_doc(project_name=f"p{i}") for i in range(3)]
 
     chosen, idx = _pick_matching_schematic_document(docs, configured_sch_file=None)
 
-    assert chosen is docs[0]
-    assert idx == 0
+    assert chosen is None
+    assert idx == -1
+
+
+def test_pick_matching_schematic_document_needs_the_folder_not_just_the_name(
+    tmp_path: Path,
+) -> None:
+    sch_file = tmp_path / "wanted.kicad_sch"
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    docs = [
+        _make_schematic_doc(project_name="wanted"),  # no path reported
+        _make_schematic_doc(project_name="wanted", project_path=str(elsewhere)),
+        _make_schematic_doc(project_name="wanted", project_path=f"{tmp_path}/"),
+    ]
+
+    chosen, idx = _pick_matching_schematic_document(docs, configured_sch_file=sch_file)
+
+    assert chosen is docs[2]
+    assert idx == 2
 
 
 def test_pick_matching_schematic_document_returns_none_when_no_match(

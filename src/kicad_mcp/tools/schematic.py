@@ -3482,34 +3482,29 @@ def _pick_matching_schematic_document(
 
     Returns ``(doc, index)`` where ``doc`` is the matching ``DocumentSpecifier``
     and ``index`` is its position in ``documents``. ``doc`` is ``None`` when
-    nothing matched. Match heuristic: ``DocumentSpecifier.project.name`` is
-    the project stem (no ``.kicad_pro`` extension); the configured schematic
-    lives at ``<project_dir>/<project_name>.kicad_sch``. Falls back to
-    ``documents[0]`` when no configured path is available so we keep the
-    pre-multi-project behavior for backward compatibility.
+    nothing matched. A document matches when ``DocumentSpecifier.project.name``
+    is the configured schematic's stem and ``project.path`` is its folder. With
+    no configured schematic nothing matches.
     """
-    if not documents:
+    if not documents or configured_sch_file is None:
+        # With no configured schematic there is nothing to tell an unrelated open
+        # schematic apart from ours, and reverting it would lose its unsaved work.
         return None, -1
-    if configured_sch_file is None:
-        return documents[0], 0
+    from kicad_mcp.ipc.project_match import same_folder
+
     target_project_stem = configured_sch_file.stem
-    target_project_dir = str(configured_sch_file.parent.resolve()).casefold()
     for index, doc in enumerate(documents):
         proj = getattr(doc, "project", None)
-        if proj is None:
-            continue
         proj_name = getattr(proj, "name", "") or ""
         proj_path = getattr(proj, "path", "") or ""
-        if proj_name != target_project_stem:
-            continue
-        # path comparison is best-effort; KiCad returns native-style paths
-        # which we casefold for Windows insensitivity.
-        if proj_path and str(Path(proj_path).resolve()).casefold() != target_project_dir:
-            continue
-        return doc, index
-    # No match — refuse to revert someone else's schematic rather than
-    # blindly using documents[0]; the audit found this was unsafe in
-    # multi-project sessions.
+        # Both the project name and its folder must be ours; a name alone is not enough.
+        if (
+            proj_name == target_project_stem
+            and proj_path
+            and same_folder(proj_path, configured_sch_file.parent)
+        ):
+            return doc, index
+    # No match: refuse to revert someone else's schematic rather than guess.
     return None, -1
 
 

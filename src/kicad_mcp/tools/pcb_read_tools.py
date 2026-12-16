@@ -32,6 +32,7 @@ from ..utils.ampacity import (
     ipc2221_current_capacity_a,
     recommended_fuse_rating_a,
 )
+from ..utils.arc_geometry import arc_bounds, arc_points
 from ..utils.board_tracks import segments_for_net
 from ..utils.cache import ttl_cache
 from ..utils.impedance import copper_thickness_mm, trace_impedance
@@ -72,33 +73,78 @@ _KEEPOUT_FLAGS = ("copper", "vias", "tracks", "pads", "footprints")
 
 
 def _mm(value_nm: float) -> str:
-    return f"{value_nm / 1_000_000:.3f}".rstrip("0").rstrip(".")
+    return _mm_text(value_nm / 1_000_000)
 
 
-def _polyline_points(polyline: Any) -> list[tuple[int, int]]:  # noqa: ANN401
-    """The vertices of a kipy PolyLine in nm; an arc contributes start, mid and end."""
-    points: list[tuple[int, int]] = []
-    for node in getattr(polyline, "nodes", []):
-        if node.has_arc:
+_ARC_STEP_MM = 0.05  # chord spacing when following an arc: area error well under 0.1%
+
+
+def _mm_text(value_mm: float) -> str:
+    rounded = round(value_mm, 4) + 0.0  # + 0.0 turns -0.0 into 0.0
+    return f"{rounded:.4f}".rstrip("0").rstrip(".")
+
+
+def _nm_point(vector: Any) -> tuple[float, float]:  # noqa: ANN401
+    return vector.x_nm / 1e6, vector.y_nm / 1e6
+
+
+def _ring_mm(polyline: Any) -> list[tuple[float, float]]:  # noqa: ANN401
+    """A KiCad PolyLine message as points in mm, its arcs followed along the curve."""
+    points: list[tuple[float, float]] = []
+    for node in polyline.nodes:
+        if node.HasField("arc"):
             arc = node.arc
-            points.extend((p.x, p.y) for p in (arc.start, arc.mid, arc.end))
+            start, mid, end = (_nm_point(p) for p in (arc.start, arc.mid, arc.end))
+            points.extend(arc_points(start, mid, end, _ARC_STEP_MM))
         else:
-            points.append((node.point.x, node.point.y))
+            points.append(_nm_point(node.point))
     return points
 
 
-def _ring_area_nm2(points: list[tuple[int, int]]) -> float:
-    """Shoelace area of a closed ring of points, in nm^2."""
+def _vertices_text(polyline: Any) -> str:  # noqa: ANN401
+    """The outline's defining points in mm; an arc is shown as arc(start mid end)."""
+    parts = []
+    for node in polyline.nodes:
+        if node.HasField("arc"):
+            arc = node.arc
+            parts.append(
+                "arc("
+                + " ".join(f"({_mm(p.x_nm)}, {_mm(p.y_nm)})" for p in (arc.start, arc.mid, arc.end))
+                + ")"
+            )
+        else:
+            parts.append(f"({_mm(node.point.x_nm)}, {_mm(node.point.y_nm)})")
+    return " ".join(parts)
+
+
+def _bounds_mm(polyline: Any) -> tuple[float, float, float, float] | None:  # noqa: ANN401
+    """Exact (min x, min y, max x, max y) of a PolyLine message, arcs included."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for node in polyline.nodes:
+        if node.HasField("arc"):
+            arc = node.arc
+            x0, y0, x1, y1 = arc_bounds(*(_nm_point(p) for p in (arc.start, arc.mid, arc.end)))
+            xs += [x0, x1]
+            ys += [y0, y1]
+        else:
+            x, y = _nm_point(node.point)
+            xs.append(x)
+            ys.append(y)
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def _ring_area_mm2(points: list[tuple[float, float]]) -> float:
+    """Shoelace area of a closed ring of points."""
     following = points[1:] + points[:1]
     twice = sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(points, following, strict=True))
     return abs(twice) / 2
 
 
 def _polygon_area_mm2(polygon: Any) -> float:  # noqa: ANN401
-    """Area of a kipy PolygonWithHoles in mm^2: the outline less its holes."""
-    area = _ring_area_nm2(_polyline_points(polygon.outline))
-    area -= sum(_ring_area_nm2(_polyline_points(hole)) for hole in polygon.holes)
-    return area / 1e12
+    """Area of a KiCad PolygonWithHoles message: the outline less its holes."""
+    area = _ring_area_mm2(_ring_mm(polygon.outline))
+    return area - sum(_ring_area_mm2(_ring_mm(hole)) for hole in polygon.holes)
 
 
 def _zone_layer_name(layer: int) -> str:
@@ -122,11 +168,11 @@ def _zone_text(index: int, zone: Any, include_outline: bool) -> list[str]:  # no
     if hasattr(zone, "priority"):
         parts.append(f"priority={zone.priority}")
     if hasattr(zone, "filled"):
-        fills = getattr(zone, "filled_polygons", {}) or {}
-        by_layer = {
-            _zone_layer_name(layer): sum(_polygon_area_mm2(p) for p in polygons)
-            for layer, polygons in fills.items()
-        }
+        by_layer: dict[str, float] = {}
+        for fill_layer in getattr(proto, "filled_polygons", []):
+            name = _zone_layer_name(fill_layer.layer)
+            area = sum(_polygon_area_mm2(p) for p in fill_layer.shapes.polygons)
+            by_layer[name] = by_layer.get(name, 0.0) + area
         fill = "filled" if zone.filled else "unfilled"
         if by_layer:
             fill += " area_mm2=" + ",".join(f"{k}:{v:.1f}" for k, v in by_layer.items())
@@ -134,19 +180,22 @@ def _zone_text(index: int, zone: Any, include_outline: bool) -> list[str]:  # no
     if bool(getattr(zone, "locked", False)):
         parts.append("locked")
     lines = [" ".join(parts)]
-    outline = getattr(zone, "outline", None)
-    if outline is not None:
-        points = _polyline_points(outline.outline)
-        if points:
-            xs, ys = [x for x, _ in points], [y for _, y in points]
-            lines.append(
-                f"   bbox_mm=({_mm(min(xs))}, {_mm(min(ys))})-({_mm(max(xs))}, {_mm(max(ys))}) "
-                f"outline_points={len(points)} holes={len(outline.holes)}"
-            )
-            if include_outline:
-                lines.append(
-                    "   outline_mm=" + " ".join(f"({_mm(x)}, {_mm(y)})" for x, y in points)
-                )
+    polygons = list(getattr(getattr(proto, "outline", None), "polygons", []))
+    boxes = [box for polygon in polygons if (box := _bounds_mm(polygon.outline))]
+    if boxes:
+        x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        vertices = sum(len(polygon.outline.nodes) for polygon in polygons)
+        holes = sum(len(polygon.holes) for polygon in polygons)
+        lines.append(
+            f"   bbox_mm=({_mm_text(x0)}, {_mm_text(y0)})-({_mm_text(x1)}, {_mm_text(y1)}) "
+            f"outline_points={vertices} holes={holes}"
+            + (f" polygons={len(polygons)}" if len(polygons) > 1 else "")
+        )
+        if include_outline:
+            for number, polygon in enumerate(polygons, start=1):
+                label = "outline_mm" if len(polygons) == 1 else f"outline{number}_mm"
+                lines.append(f"   {label}=" + _vertices_text(polygon.outline))
     return lines
 
 

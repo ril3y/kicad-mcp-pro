@@ -78,10 +78,10 @@ def get_board() -> Board:
     from .ipc.project_match import other_project_open
 
     try:
-        project_path = board.document.project.path
+        document = board.document
     except AttributeError:
-        project_path = None
-    refusal = other_project_open(project_path, editor="PCB editor")
+        document = None
+    refusal = other_project_open(document, editor="PCB editor")
     if refusal:
         raise KiCadConnectionError(refusal)
     return board

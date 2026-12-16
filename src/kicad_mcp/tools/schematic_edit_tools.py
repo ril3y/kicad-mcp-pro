@@ -183,30 +183,59 @@ def register(mcp: FastMCP) -> None:
     def sch_update_properties(reference: str, field: str, value: str) -> str:
         """Update a property on a placed symbol.
 
-        With eeschema open the change is made live over IPC on the active sheet (every
-        unit of the reference) and is kept by sch_save(). Without it, or when the
-        reference is not on the active sheet, the schematic file is edited instead.
+        With eeschema open the change is made live over IPC on the active sheet, on
+        every unit of the reference there, and is kept by sch_save(). If the reference
+        is not on the active sheet, nothing changes: call sch_set_active_sheet() first.
+        Only when KiCad is not running is the root schematic file edited instead.
+        Reference itself cannot be changed here.
         """
         payload = UpdatePropertiesInput(reference=reference, field=field, value=value)
         from kicad_mcp.ipc.runtime_gate import (
             SCH_IPC_PERSISTENCE_HINT,
             SchematicIPCRequiredError,
+            SchematicTargetError,
             get_active_sheet,
             route_schematic_update_property,
         )
 
+        builtin = {"value": "Value", "footprint": "Footprint", "datasheet": "Datasheet"}
+        builtin["description"] = "Description"
+        field_name = builtin.get(payload.field.strip().casefold(), payload.field.strip())
+        sheet = get_active_sheet() or "/"
         try:
-            units = route_schematic_update_property(payload.reference, payload.field, payload.value)
-        except SchematicIPCRequiredError:
-            units = 0
-        if units:
+            done = route_schematic_update_property(payload.reference, field_name, payload.value)
+        except (SchematicTargetError, ValueError) as exc:
+            return f"Nothing was changed: {exc}"
+        except SchematicIPCRequiredError as exc:
+            ipc_unavailable = str(exc)
+        else:
+            if not any(done.values()):
+                return (
+                    f"{payload.reference} is not on sheet {sheet}, so nothing was changed. "
+                    "Call sch_set_active_sheet() with the sheet it is on."
+                )
+            lines = []
+            if done["updated"]:
+                lines.append(
+                    f"Updated {field_name} on {', '.join(done['updated'])} on sheet {sheet} "
+                    f"via IPC. {SCH_IPC_PERSISTENCE_HINT}"
+                )
+            if done["refused"]:
+                lines.append("KiCad refused: " + "; ".join(done["refused"]))
+            if done["unconfirmed"]:
+                lines.append(
+                    "KiCad did not confirm (check them): " + ", ".join(done["unconfirmed"])
+                )
+            return "\n".join(lines)
+
+        if sheet != "/":
             return (
-                f"Updated {payload.reference}.{payload.field} on {units} unit(s) on sheet "
-                f"{get_active_sheet() or '/'} via IPC. {SCH_IPC_PERSISTENCE_HINT}"
+                f"Nothing was changed: KiCad is not reachable ({ipc_unavailable}), and the "
+                f"schematic file can only be edited on the root sheet, not {sheet}."
             )
         try:
             with _hardening_tool_context("sch_update_properties"):
-                result = update_symbol_property(reference, field, value)
+                result = update_symbol_property(payload.reference, field_name, payload.value)
         except hardening.HardeningError as exc:
             return _hardening_error_response(exc)
         return f"{result}\n{_reload_schematic()}"
@@ -486,21 +515,36 @@ def register(mcp: FastMCP) -> None:
         from kicad_mcp.ipc.runtime_gate import (
             SCH_IPC_PERSISTENCE_HINT,
             SchematicIPCRequiredError,
+            SchematicTargetError,
+            get_active_sheet,
             route_schematic_delete_by_reference,
         )
 
         ipc_unavailable_reason: str | None = None
+        sheet = get_active_sheet() or "/"
         try:
             symbols, _wires = route_schematic_delete_by_reference(payload.reference)
+        except SchematicTargetError as exc:
+            # KiCad is up but the target is wrong, ambiguous or unconfirmed: editing the
+            # file instead could delete a symbol on a sheet nobody asked for.
+            return f"Nothing deleted: {exc}"
+        except SchematicIPCRequiredError as exc:
+            ipc_unavailable_reason = str(exc)
+        else:
             if symbols > 0:
                 return (
                     f"Deleted {symbols} symbol(s) for '{payload.reference}' via IPC. "
                     f"{SCH_IPC_PERSISTENCE_HINT}"
                 )
-            # IPC reachable but reference not in the live session — fall
-            # through to file path in case the symbol exists on disk only.
-        except SchematicIPCRequiredError as exc:
-            ipc_unavailable_reason = str(exc)
+            return (
+                f"{payload.reference} is not on sheet {sheet}, so nothing was deleted. "
+                "Call sch_set_active_sheet() with the sheet it is on."
+            )
+        if sheet != "/":
+            return (
+                f"Nothing deleted: KiCad is not reachable ({ipc_unavailable_reason}), and the "
+                f"schematic file can only be edited on the root sheet, not {sheet}."
+            )
 
         removed_wire_count = 0
         removed_symbol_count = 0

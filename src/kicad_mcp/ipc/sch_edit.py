@@ -104,12 +104,18 @@ def route_schematic_delete_by_reference(
         GetItemsResponse,
         GetOpenDocuments,
         GetOpenDocumentsResponse,
+        ItemDeletionStatus,
     )
-    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_SYMBOL
     from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import (
         SchematicSymbolInstance,
     )
+
+    from .sch_gate import SchematicTargetError
 
     client = kicad_factory()
 
@@ -125,7 +131,13 @@ def route_schematic_delete_by_reference(
     get = GetItems()
     get.header.document.CopyFrom(doc)
     get.types.append(KOT_SCH_SYMBOL)
-    items = list(client.send(get, GetItemsResponse).items)
+    listing = client.send(get, GetItemsResponse)
+    if listing.status != ItemRequestStatus.IRS_OK:
+        raise SchematicTargetError(
+            f"KiCad did not list the sheet's symbols ({ItemRequestStatus.Name(listing.status)}"
+            "), so nothing was deleted."
+        )
+    items = list(listing.items)
 
     delete = DeleteItems()
     delete.header.document.CopyFrom(doc)
@@ -141,13 +153,23 @@ def route_schematic_delete_by_reference(
     if matched == 0:
         return (0, 0)
 
-    client.send(delete, DeleteItemsResponse)
+    response = client.send(delete, DeleteItemsResponse)
+    confirmed = sum(
+        1 for result in response.deleted_items if result.status == ItemDeletionStatus.IDS_OK
+    )
+    if confirmed == 0:
+        # Something may or may not have been deleted: never fall back to the file.
+        raise SchematicTargetError(
+            f"KiCad did not confirm deleting {reference} ({matched} symbol(s) asked, "
+            f"request {ItemRequestStatus.Name(response.status)}); check the sheet."
+        )
     logger.info(
         "schematic_ipc_delete_by_reference_succeeded",
         reference=reference,
-        symbols_deleted=matched,
+        symbols_asked=matched,
+        symbols_deleted=confirmed,
     )
-    return (matched, 0)
+    return (confirmed, 0)
 
 
 _MANDATORY_FIELD_ATTRS = {
@@ -367,15 +389,37 @@ def route_schematic_update_property(
     value: str,
     *,
     kicad_factory: _KiCadFactory | None = None,
-) -> int:
+) -> dict[str, Any]:
     """Set one field of a placed symbol on the active sheet, over IPC.
 
-    Every unit of the reference on the sheet gets the value, as the file path does.
-    The five built-in fields (Reference, Value, Footprint, Datasheet, Description)
-    match case-insensitively, as do user fields; a missing user field is added,
-    hidden, at the symbol's origin. Returns how many symbol units KiCad updated;
-    0 means the reference is not on the active sheet and nothing was sent.
+    Every unit of the reference on the active sheet gets the value; units on other
+    sheets are not touched. The built-in fields (Value, Footprint, Datasheet,
+    Description) match whatever their case; user fields match their exact name, and a
+    missing one is added, hidden, at the symbol's origin. Reference cannot be changed
+    here, because the units of a package can sit on several sheets.
+
+    Raises ``ValueError`` for an unusable request (an unannotated reference, a
+    reference naming two symbols of the same unit) and :class:`SchematicTargetError`
+    when KiCad's answer cannot be trusted. Returns the units KiCad confirmed
+    (``updated``), refused (``refused``, with the reason) and did not answer for
+    (``unconfirmed``), as reference/unit labels; all three empty means the reference is
+    not on the active sheet and nothing was sent.
     """
+    reference = reference.strip()
+    field = field.strip()
+    if not reference or "?" in reference:
+        raise ValueError(
+            f"{reference or 'An empty reference'!r} is not annotated; annotate the "
+            "schematic first (sch_annotate)."
+        )
+    if not field:
+        raise ValueError("The field name is empty.")
+    if field.casefold() == "reference":
+        raise ValueError(
+            "Reference cannot be changed with sch_update_properties: the units of a "
+            "package can sit on several sheets. Re-annotate instead."
+        )
+
     ok, reason = sch_gate.check_ipc_gate(kicad_factory=kicad_factory)
     if not ok:
         raise SchematicIPCRequiredError(reason)
@@ -402,7 +446,8 @@ def route_schematic_update_property(
         SchematicSymbolInstance,
     )
 
-    from ._master_client import ApiError, MasterAny
+    from ._master_client import MasterAny
+    from .sch_gate import SchematicTargetError
 
     client = kicad_factory()
     docs_req = GetOpenDocuments()
@@ -415,25 +460,41 @@ def route_schematic_update_property(
     get = GetItems()
     get.header.document.CopyFrom(doc)
     get.types.append(KOT_SCH_SYMBOL)
+    listing = client.send(get, GetItemsResponse)
+    if listing.status != ItemRequestStatus.IRS_OK:
+        raise SchematicTargetError(
+            f"KiCad did not list the sheet's symbols ({ItemRequestStatus.Name(listing.status)}"
+            "), so nothing was changed."
+        )
     matches: list[Any] = []
-    for any_item in client.send(get, GetItemsResponse).items:
+    for any_item in listing.items:
         inst = SchematicSymbolInstance()
         if any_item.Unpack(inst) and inst.reference_field.text.text == reference:
             matches.append(inst)
+    result: dict[str, Any] = {"updated": [], "refused": [], "unconfirmed": []}
     if not matches:
-        return 0
+        return result
+    units = [m.unit.unit or 1 for m in matches]
+    if len(set(units)) != len(units):
+        raise ValueError(
+            f"{reference} names {len(matches)} symbols with the same unit on sheet "
+            f"{get_active_sheet() or '/'}; fix the duplicate reference first."
+        )
 
-    wanted = field.strip().casefold()
+    def label(symbol: Any) -> str:  # noqa: ANN401
+        return reference if len(matches) == 1 else f"{reference} unit {symbol.unit.unit or 1}"
+
+    wanted = field.casefold()
     update = UpdateItems()
     update.header.document.CopyFrom(doc)
     for symbol in matches:
         if wanted in _MANDATORY_FIELD_ATTRS:
             target = getattr(symbol, _MANDATORY_FIELD_ATTRS[wanted])
         else:
-            target = next((f for f in symbol.user_fields if f.name.casefold() == wanted), None)
+            target = next((f for f in symbol.user_fields if f.name == field), None)
             if target is None:
                 target = symbol.user_fields.add()
-                target.name = field.strip()
+                target.name = field
                 target.visible = False
                 target.text.position.CopyFrom(symbol.position)
         target.text.text = value
@@ -445,23 +506,30 @@ def route_schematic_update_property(
         update.items.append(packed)
 
     response = client.send(update, UpdateItemsResponse)
-    results = list(response.updated_items)
-    if response.status != ItemRequestStatus.IRS_OK or len(results) != len(matches):
-        raise ApiError(
-            f"KiCad did not apply {field} on {reference}: request status "
-            f"{ItemRequestStatus.Name(response.status)}, {len(results)} of "
-            f"{len(matches)} item result(s)."
-        )
-    rejected = [r.status.error_message for r in results if r.status.code != ItemStatusCode.ISC_OK]
-    if rejected:
-        raise ApiError(f"KiCad rejected {field} on {reference}: {'; '.join(rejected)}")
+    by_id: dict[str, Any] = {}
+    for item_result in response.updated_items:
+        echoed = SchematicSymbolInstance()
+        if item_result.item.Unpack(echoed) and echoed.id.value:
+            by_id[echoed.id.value] = item_result.status
+    for symbol in matches:
+        status = by_id.get(symbol.id.value)
+        if status is None:
+            result["unconfirmed"].append(label(symbol))
+        elif status.code == ItemStatusCode.ISC_OK:
+            result["updated"].append(label(symbol))
+        else:
+            reason = status.error_message or ItemStatusCode.Name(status.code)
+            result["refused"].append(f"{label(symbol)}: {reason}")
     logger.info(
-        "schematic_ipc_update_property_succeeded",
+        "schematic_ipc_update_property",
         reference=reference,
         field=field,
-        units=len(matches),
+        request_status=ItemRequestStatus.Name(response.status),
+        updated=len(result["updated"]),
+        refused=len(result["refused"]),
+        unconfirmed=len(result["unconfirmed"]),
     )
-    return len(matches)
+    return result
 
 
 def route_schematic_delete_items(

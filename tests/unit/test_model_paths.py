@@ -286,7 +286,6 @@ def installs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
     """KiCad 11 configured, with a KiCad 10 install and its library checkout beside it."""
     monkeypatch.setattr(model_paths, "_platform_candidates", lambda: [])
     monkeypatch.delenv(model_paths.LIBRARY_DIRS_ENV, raising=False)
-    model_paths._model_libraries.cache_clear()
     apps = tmp_path / "Applications"
     cli = apps / "KiCad-11" / "KiCad.app" / "Contents" / "MacOS" / "kicad-cli"
     cli.parent.mkdir(parents=True)
@@ -349,11 +348,17 @@ def test_report_names_the_folder_and_suggests_a_remap_when_it_is_already_set(
     resistor = "${KICAD9_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step"
     missing = Counter({resistor: 3, "${KIPRJMOD}/libs/gone.step": 1})
     defined = {"KICAD11_3DMODEL_DIR": str(installs["bundled"])}
-    text = "\n".join(
-        pcb_models._unresolved_lines(
-            missing, pcb_models._located(missing, installs["cli"]), defined
+
+    def resolves(path: str) -> bool:
+        return model_paths.resolve(path, installs["root"], installs["cli"], 11, defined) is not None
+
+    def lines(board_paths: list[str]) -> str:
+        located = pcb_models._located(missing, installs["cli"])
+        return "\n".join(
+            pcb_models._unresolved_lines(missing, located, defined, board_paths, resolves)
         )
-    )
+
+    text = lines(list(missing))
 
     assert "not where KiCad looks: 1 model file(s), 3 reference(s)" in text
     assert f"KICAD9_3DMODEL_DIR = {installs['bundled']}  (1 file(s), 3 reference(s))" in text
@@ -364,13 +369,15 @@ def test_report_names_the_folder_and_suggests_a_remap_when_it_is_already_set(
     # SOT-23 is only in the other folder: a remap to KICAD11 would miss it, so none
     # is suggested.
     missing["${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"] = 2
-    split = "\n".join(
-        pcb_models._unresolved_lines(
-            missing, pcb_models._located(missing, installs["cli"]), defined
-        )
-    )
+    split = lines(list(missing))
     assert "(2 file(s), 5 reference(s); 1 other folder(s) also used)" in split
     assert "pcb_remap_3d_models(" not in split
+    del missing["${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"]
+
+    # Codex: a KICAD9 link that works today but is missing from the KICAD11 folder
+    # would break, so no remap is suggested either.
+    working = "${KICAD9_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"
+    assert "pcb_remap_3d_models(" not in lines([*missing, working])
 
 
 def test_report_asks_for_the_setting_when_no_variable_points_at_the_folder(

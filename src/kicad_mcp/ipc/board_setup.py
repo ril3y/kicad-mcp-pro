@@ -81,7 +81,7 @@ def _board_document(client: MasterKiCadClient) -> Any:  # noqa: ANN401
         raise RuntimeError("No board is open in KiCad.")
     from .project_match import other_project_open
 
-    refusal = other_project_open(documents[0].project.path, editor="PCB editor")
+    refusal = other_project_open(documents[0], editor="PCB editor")
     if refusal:
         raise RuntimeError(refusal)
     return documents[0]

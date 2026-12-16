@@ -380,4 +380,9 @@ def open_schematic(*, client: MasterKiCadClient | None = None) -> Schematic:
     docs = list(response.documents)
     if not docs:
         raise ApiError("No schematic document open in eeschema")
+    from .project_match import other_project_open
+
+    refusal = other_project_open(docs[0], editor="schematic editor")
+    if refusal:
+        raise ApiError(refusal)
     return Schematic(docs[0], client=c)

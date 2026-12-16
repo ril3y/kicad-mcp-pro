@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -127,6 +127,8 @@ def _unresolved(paths: Iterable[str], board_dir: Path, cli: Path, major: int) ->
 
 def _located(missing: Counter[str], cli: Path) -> dict[str, tuple[Path, Path]]:
     """The unresolved paths that are in a KiCad model library on this machine."""
+    if not missing:
+        return {}
     libraries = model_paths.model_libraries(cli)
     located = {}
     for path in missing:
@@ -149,11 +151,35 @@ def _set_variable_for(library: Path, defined: dict[str, str]) -> str | None:
     return None
 
 
+def _remap_keeps_everything(
+    old: str,
+    new: str,
+    board_paths: Iterable[str],
+    resolves: Callable[[str], bool] | None,
+) -> bool:
+    """Whether every board path under ``${old}`` still resolves as ``${new}``."""
+    if resolves is None:
+        return False
+    for path in set(board_paths):
+        moved = model_paths.remap(path, f"${{{old}}}", f"${{{new}}}")
+        if moved is not None and not resolves(moved):
+            return False
+    return True
+
+
 def _unresolved_lines(
     missing: Counter[str],
     located: dict[str, tuple[Path, Path]] | None = None,
     defined: dict[str, str] | None = None,
+    board_paths: Iterable[str] = (),
+    resolves: Callable[[str], bool] | None = None,
 ) -> list[str]:
+    """Describe the model paths that do not resolve.
+
+    A remap to an already set variable is only suggested when every board path under
+    the old variable, including ones that work today, would still resolve after it;
+    ``board_paths`` and ``resolves`` let that be checked.
+    """
     if not missing:
         return ["Every model path now points at a file on this machine."]
     located = located or {}
@@ -183,7 +209,11 @@ def _unresolved_lines(
             )
             # Only when every file is in that one folder would the remap find them all.
             already = None if others else _set_variable_for(library, defined or {})
-            if already and already != variable:
+            if (
+                already
+                and already != variable
+                and _remap_keeps_everything(variable, already, board_paths, resolves)
+            ):
                 remaps.append((variable, already))
         for variable, already in remaps:
             lines.append(
@@ -333,8 +363,17 @@ def register(mcp: FastMCP) -> None:
             except (OSError, ValueError) as exc:
                 return f"3D models not changed: {exc}"
             lines.append(f"Changed {len(changes)} model reference(s). {note}")
-        defined = model_paths.variables(path.parent, cli, _kicad_major(str(cli)))
-        lines.extend(_unresolved_lines(missing, _located(missing, cli), defined))
+        major = _kicad_major(str(cli))
+        defined = model_paths.variables(path.parent, cli, major)
+        lines.extend(
+            _unresolved_lines(
+                missing,
+                _located(missing, cli),
+                defined,
+                after,
+                lambda p: model_paths.resolve(p, path.parent, cli, major, defined) is not None,
+            )
+        )
         return "\n".join(lines)
 
     @mcp.tool()

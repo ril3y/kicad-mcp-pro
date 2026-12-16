@@ -13,7 +13,6 @@ import os
 import platform
 import re
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -141,19 +140,22 @@ def _install_roots(kicad_cli: Path) -> list[Path]:
     install = app.parent if app is not None else kicad_cli.parent.parent
     roots = [install]
     try:
+        # Names first: under /usr the parent is /, and probing every mount is slow.
+        named = [s for s in install.parent.iterdir() if s.name.casefold().startswith("kicad")]
         roots += sorted(
-            (
-                sibling
-                for sibling in install.parent.iterdir()
-                if sibling.is_dir()
-                and sibling != install
-                and sibling.name.casefold().startswith("kicad")
-            ),
-            reverse=True,  # newer versions sort later by name; try them first
+            (s for s in named if s != install and s.is_dir()),
+            key=_version_key,
+            reverse=True,  # newest first
         )
     except OSError:
         pass
     return roots
+
+
+def _version_key(folder: Path) -> tuple[tuple[int, ...], str]:
+    """Sort key putting KiCad-11 after KiCad-9 and 10.0 after 9.0."""
+    numbers = tuple(int(n) for n in re.findall(r"\d+", folder.name))
+    return numbers, folder.name
 
 
 def _library_candidates(root: Path) -> list[Path]:
@@ -179,16 +181,17 @@ def _platform_candidates() -> list[Path]:
         return [c for root in roots for c in _library_candidates(root)]
     if system == "Windows":
         program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        versions = sorted((program_files / "KiCad").glob("*"), reverse=True)
+        versions = sorted((program_files / "KiCad").glob("*"), key=_version_key, reverse=True)
         return [v / "share" / "kicad" / "3dmodels" for v in versions]
+    flatpak = "app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels"
     return [
         Path("/usr/share/kicad/3dmodels"),
         Path("/usr/local/share/kicad/3dmodels"),
-        Path("/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels"),
+        Path("/var/lib/flatpak") / flatpak,
+        Path.home() / ".local" / "share" / "flatpak" / flatpak,
     ]
 
 
-@lru_cache(maxsize=8)
 def _model_libraries(kicad_cli: str, extra: str) -> tuple[Path, ...]:
     candidates = [Path(entry).expanduser() for entry in extra.split(os.pathsep) if entry]
     for root in _install_roots(Path(kicad_cli)):

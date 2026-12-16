@@ -78,6 +78,15 @@ class SchematicIPCRequiredError(RuntimeError):
         self.reason = reason
 
 
+class SchematicTargetError(SchematicIPCRequiredError):
+    """KiCad is reachable, but the document or sheet to edit cannot be safely named.
+
+    Another project is open, the sheet is ambiguous or missing, or KiCad's answer was
+    not usable. Unlike a closed KiCad this must stop the edit: falling back to the
+    schematic file would edit a sheet nobody asked for.
+    """
+
+
 class SymbolPlacedButNotUpdatedError(RuntimeError):
     """A symbol was placed, but KiCad did not confirm the follow-up field update.
 
@@ -449,14 +458,14 @@ def _resolve_sheet(client: Any, doc: Any, sheet: str) -> Any:  # noqa: ANN401
     """
     from .project_match import other_project_open
 
-    refusal = other_project_open(doc.project.path, editor="schematic editor")
+    refusal = other_project_open(doc, editor="schematic editor")
     if refusal:
-        raise SchematicIPCRequiredError(refusal)
+        raise SchematicTargetError(refusal)
     try:
         paths = list_sheet_paths(client, doc)
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a refusal
         logger.warning("schematic_sheet_lookup_failed", error=str(exc))
-        raise SchematicIPCRequiredError(
+        raise SchematicTargetError(
             f"Could not list the schematic's sheets to find the "
             f"{'root sheet' if not sheet else repr(sheet) + ' sheet'}, so nothing was "
             f"changed: {exc}"
@@ -473,7 +482,7 @@ def _resolve_sheet(client: Any, doc: Any, sheet: str) -> Any:  # noqa: ANN401
             if human_path == "/":
                 return pointed_at(sheet_path)
         logger.warning("schematic_root_sheet_not_reported")
-        raise SchematicIPCRequiredError(
+        raise SchematicTargetError(
             "KiCad did not report the root sheet, so nothing was changed. "
             "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."
         )
@@ -488,11 +497,11 @@ def _resolve_sheet(client: Any, doc: Any, sheet: str) -> Any:  # noqa: ANN401
         return pointed_at(hits[0][1])
     if len(hits) > 1:
         choices = ", ".join(h for h, _sp in hits)
-        raise SchematicIPCRequiredError(
+        raise SchematicTargetError(
             f"Sheet {sheet!r} names {len(hits)} sheets ({choices}). "
             "Call sch_set_active_sheet() with the full path of one of them."
         )
-    raise SchematicIPCRequiredError(
+    raise SchematicTargetError(
         f"Sheet {sheet!r} was not found in the open schematic. "
         "Call sch_set_active_sheet() with a sheet from sch_list_sheets()."
     )
