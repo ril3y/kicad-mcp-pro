@@ -329,7 +329,9 @@ async def test_export_bom_consolidates_flat_schematic_siblings(sample_project, m
                 ]
             }
 
-    monkeypatch.setattr("kicad_mcp.tools.library.get_schematic_backend", lambda: FakeBackend())
+    monkeypatch.setattr(
+        "kicad_mcp.tools.library_sourcing.get_schematic_backend", lambda: FakeBackend()
+    )
 
     server = build_server("full")
     await call_tool_text(server, "kicad_set_project", {"project_dir": str(sample_project)})

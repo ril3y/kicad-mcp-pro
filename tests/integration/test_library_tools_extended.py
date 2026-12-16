@@ -157,7 +157,12 @@ async def test_library_symbol_footprint_and_generator_surface(
         },
     )
 
-    monkeypatch.setattr("kicad_mcp.tools.library.update_symbol_property", lambda *_args: None)
+    # lib_assign_footprint (library) and lib_assign_lcsc_to_symbol (library_sourcing)
+    # each call update_symbol_property.
+    for module in ("library", "library_sourcing"):
+        monkeypatch.setattr(
+            f"kicad_mcp.tools.{module}.update_symbol_property", lambda *_args: None
+        )
     assigned = await call_tool_text(
         server,
         "lib_assign_footprint",
@@ -197,12 +202,14 @@ async def test_library_live_component_surface(
     server = build_server("full")
     await call_tool_text(server, "kicad_set_project", {"project_dir": str(sample_project)})
     monkeypatch.setattr(
-        "kicad_mcp.tools.library._component_search_client",
+        "kicad_mcp.tools.library_sourcing._component_search_client",
         lambda _src: FakeComponentClient(),
     )
-    monkeypatch.setattr("kicad_mcp.tools.library.update_symbol_property", lambda *_args: None)
     monkeypatch.setattr(
-        "kicad_mcp.tools.library._schematic_component_rows",
+        "kicad_mcp.tools.library_sourcing.update_symbol_property", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        "kicad_mcp.tools.library_sourcing._schematic_component_rows",
         lambda: [
             {
                 "reference": "U1",
@@ -296,7 +303,7 @@ async def test_library_live_component_edge_cases(
     server = build_server("full")
     await call_tool_text(server, "kicad_set_project", {"project_dir": str(sample_project)})
     monkeypatch.setattr(
-        "kicad_mcp.tools.library._component_search_client",
+        "kicad_mcp.tools.library_sourcing._component_search_client",
         lambda _src: FakeComponentClient(),
     )
 
@@ -305,7 +312,7 @@ async def test_library_live_component_edge_cases(
     def record_update(reference: str, field: str, value: str) -> None:
         updates.append((reference, field, value))
 
-    monkeypatch.setattr("kicad_mcp.tools.library.update_symbol_property", record_update)
+    monkeypatch.setattr("kicad_mcp.tools.library_sourcing.update_symbol_property", record_update)
 
     no_match = await call_tool_text(
         server,
@@ -347,7 +354,7 @@ async def test_library_live_component_edge_cases(
     def fail_update(_reference: str, _field: str, _value: str) -> None:
         raise RuntimeError("schematic locked")
 
-    monkeypatch.setattr("kicad_mcp.tools.library.update_symbol_property", fail_update)
+    monkeypatch.setattr("kicad_mcp.tools.library_sourcing.update_symbol_property", fail_update)
     update_failed = await call_tool_text(
         server,
         "lib_bind_part_to_symbol",

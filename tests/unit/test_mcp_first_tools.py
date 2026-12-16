@@ -62,7 +62,7 @@ def test_symbol_pins_are_sorted_and_flag_hidden_pins() -> None:
 async def test_symbol_info_and_derive_reach_the_base_symbol(
     sample_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("kicad_mcp.tools.library._read_symbol_file", lambda library: LIBRARY)
+    monkeypatch.setattr("kicad_mcp.tools.library_index._read_symbol_file", lambda library: LIBRARY)
     server = build_server("full")
 
     info = await call_tool_text(
@@ -208,7 +208,8 @@ async def test_lib_set_pin_types_sets_many_and_refuses_bad_input(
     library = sample_project / "parts.kicad_sym"
     library.write_text(LIBRARY, encoding="utf-8")
     monkeypatch.setattr(
-        "kicad_mcp.tools.library.validate_via_kicad_cli", lambda text, cli, **kw: (True, "")
+        "kicad_mcp.tools.library_authoring.validate_via_kicad_cli",
+        lambda text, cli, **kw: (True, ""),
     )
     server = build_server("full")
     args = {"symbol_name": "BASE", "library_path": str(library)}

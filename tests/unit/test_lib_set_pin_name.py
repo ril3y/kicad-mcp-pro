@@ -78,7 +78,9 @@ def _setup(tmp_path: Path, monkeypatch) -> tuple[Path, SimpleNamespace]:
         kicad_cli=_CLI if _CLI else Path("kicad-cli-stub"),
         max_items_per_response=50,
     )
-    monkeypatch.setattr("kicad_mcp.tools.library.get_config", lambda: fake_cfg)
+    # The tool, the browse tools and the library lookup each read get_config.
+    for module in ("library", "library_index", "library_authoring"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{module}.get_config", lambda: fake_cfg)
     return lib, fake_cfg
 
 

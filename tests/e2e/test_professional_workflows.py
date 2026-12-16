@@ -88,7 +88,7 @@ async def test_scenario_1_mcu_board_workflow(
         ),
     )
     monkeypatch.setattr(
-        "kicad_mcp.tools.library._component_search_client",
+        "kicad_mcp.tools.library_sourcing._component_search_client",
         lambda source: _WorkflowComponentClient(),
     )
     monkeypatch.setattr(

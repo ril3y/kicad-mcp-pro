@@ -299,7 +299,7 @@ async def test_project_resources_prompts_and_library_surface(
             return None
 
     monkeypatch.setattr(
-        "kicad_mcp.tools.library._component_search_client",
+        "kicad_mcp.tools.library_sourcing._component_search_client",
         lambda source: FakeComponentClient(),
     )
 
@@ -350,7 +350,7 @@ async def test_project_resources_prompts_and_library_surface(
         return f"Updated {reference}.{field}."
 
     monkeypatch.setattr(
-        "kicad_mcp.tools.library.update_symbol_property",
+        "kicad_mcp.tools.library_sourcing.update_symbol_property",
         fake_update_symbol_property,
     )
     bound_part = await call_tool_text(
