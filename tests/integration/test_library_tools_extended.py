@@ -160,9 +160,7 @@ async def test_library_symbol_footprint_and_generator_surface(
     # lib_assign_footprint (library) and lib_assign_lcsc_to_symbol (library_sourcing)
     # each call update_symbol_property.
     for module in ("library", "library_sourcing"):
-        monkeypatch.setattr(
-            f"kicad_mcp.tools.{module}.update_symbol_property", lambda *_args: None
-        )
+        monkeypatch.setattr(f"kicad_mcp.tools.{module}.update_symbol_property", lambda *_args: None)
     assigned = await call_tool_text(
         server,
         "lib_assign_footprint",

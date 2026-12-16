@@ -133,7 +133,7 @@ def test_sch_add_wire_response_warns_when_snap_disabled(
         sent.extend(protos)
         return "Created 1 item via IPC."
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", fake_create)
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", fake_create)
 
     server = build_server("schematic")
     result = asyncio.run(
@@ -170,7 +170,7 @@ def test_sch_add_wire_response_is_plain_when_snap_enabled(
     from tests.conftest import call_tool_text
 
     monkeypatch.setattr(
-        "kicad_mcp.tools.schematic.route_schematic_create",
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_create",
         lambda _protos: "Created 1 item via IPC.",
     )
 

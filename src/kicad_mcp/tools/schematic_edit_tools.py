@@ -1,0 +1,537 @@
+"""Schematic edit tools: pins and gates, properties, moves, fields, deletes, save, clear."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, cast
+
+from mcp.server.fastmcp import FastMCP
+
+from ..config import get_config
+from ..models.schematic import (
+    DeleteSymbolInput,
+    DeleteWireInput,
+    MoveSymbolInput,
+)
+from ..utils.sexpr import (
+    _extract_block,
+)
+from . import _schematic_hardening as hardening
+from .metadata import headless_compatible
+from .schematic import (
+    _attach_snap_warning,
+    _available_units_from_blocks,
+    _coord_pair_key,
+    _extract_wires,
+    _find_placed_symbol_block,
+    _find_placed_symbol_blocks,
+    _fmt_mm,
+    _get_schematic_file,
+    _hardening_error_response,
+    _hardening_tool_context,
+    _load_schematic_state,
+    _load_symbol_blocks,
+    _parse_symbol_block,
+    _parse_wire_block,
+    _reload_schematic,
+    _save_schematic_state,
+    _shift_symbol_block,
+    _snap_notice,
+    _snap_point,
+    _split_lib_id,
+    _symbol_by_reference,
+    _symbol_connection_points,
+    _wire_id_matches,
+    _wire_signature,
+    get_pin_alias_positions,
+    transactional_write,
+    update_symbol_property,
+)
+
+
+def register(mcp: FastMCP) -> None:
+    """Register the schematic edit tools."""
+
+    @mcp.tool()
+    @headless_compatible
+    def sch_set_hop_over(enabled: bool = True) -> str:
+        """Toggle KiCad 10 hop-over display in the active project settings."""
+        cfg = get_config()
+        if cfg.project_file is None or not cfg.project_file.exists():
+            raise ValueError(
+                "No project file is configured. Call kicad_set_project() before changing "
+                "schematic display settings."
+            )
+        try:
+            project_payload = json.loads(cfg.project_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Project file '{cfg.project_file}' does not contain valid JSON."
+            ) from exc
+        if not isinstance(project_payload, dict):
+            raise ValueError("The active project file must contain a JSON object.")
+
+        schematic_settings = cast(
+            dict[str, object],
+            project_payload.setdefault("schematic", {}),
+        )
+        schematic_settings["hop_over_display"] = bool(enabled)
+        cfg.project_file.write_text(json.dumps(project_payload, indent=2), encoding="utf-8")
+        return (
+            f"Hop-over display set to {'enabled' if enabled else 'disabled'} in {cfg.project_file}."
+        )
+
+    @mcp.tool()
+    @headless_compatible
+    def sch_list_swappable_pins(component_ref: str) -> str:
+        """List candidate pins and units that can participate in a swap workflow."""
+        symbol = _symbol_by_reference(component_ref)
+        library, symbol_name = _split_lib_id(str(symbol.get("lib_id", "")))
+        pins = sorted(
+            {
+                alias
+                for alias in get_pin_alias_positions(
+                    library,
+                    symbol_name,
+                    float(symbol.get("x", 0.0)),
+                    float(symbol.get("y", 0.0)),
+                    int(symbol.get("rotation", 0)),
+                    int(symbol.get("unit", 1)),
+                )
+                if alias and alias.isdigit()
+            },
+            key=int,
+        )
+
+        symbol_blocks = _load_symbol_blocks(library, symbol_name)
+        units = sorted(_available_units_from_blocks(symbol_blocks)) if symbol_blocks else []
+
+        return json.dumps(
+            {
+                "reference": component_ref,
+                "pins": pins,
+                "gates": units,
+                "note": "Recorded swaps are stored as back-annotation intents in .kicad-mcp.",
+            },
+            indent=2,
+        )
+
+    @mcp.tool()
+    @headless_compatible
+    def sch_swap_pins(component_ref: str, pin_a: str, pin_b: str) -> str:
+        """Record a pin-swap back-annotation intent for a component."""
+        swappable = json.loads(sch_list_swappable_pins(component_ref))
+        pins = cast(list[str], swappable.get("pins", []))
+        if pin_a not in pins or pin_b not in pins:
+            return (
+                f"Pins '{pin_a}' and/or '{pin_b}' are not swappable candidates "
+                f"for '{component_ref}'."
+            )
+
+        state = _load_schematic_state("pin_swaps.json", {"swaps": []})
+        swaps = cast(list[dict[str, str]], state.setdefault("swaps", []))
+        swaps.append(
+            {
+                "reference": component_ref,
+                "pin_a": pin_a,
+                "pin_b": pin_b,
+            }
+        )
+        path = _save_schematic_state("pin_swaps.json", state)
+        return f"Recorded pin swap {component_ref}:{pin_a}<->{pin_b} in {path}."
+
+    @mcp.tool()
+    @headless_compatible
+    def sch_swap_gates(component_ref: str, gate_a: int, gate_b: int) -> str:
+        """Record a gate-swap back-annotation intent for a multi-unit component."""
+        swappable = json.loads(sch_list_swappable_pins(component_ref))
+        gates = cast(list[int], swappable.get("gates", []))
+        if gate_a not in gates or gate_b not in gates:
+            return f"Gates '{gate_a}' and/or '{gate_b}' are not available on '{component_ref}'."
+
+        state = _load_schematic_state("gate_swaps.json", {"swaps": []})
+        swaps = cast(list[dict[str, object]], state.setdefault("swaps", []))
+        swaps.append(
+            {
+                "reference": component_ref,
+                "gate_a": gate_a,
+                "gate_b": gate_b,
+            }
+        )
+        path = _save_schematic_state("gate_swaps.json", state)
+        return f"Recorded gate swap {component_ref}:{gate_a}<->{gate_b} in {path}."
+
+    @mcp.tool()
+    def sch_add_jumper(
+        x_mm: float,
+        y_mm: float,
+        pins: int = 2,
+        open_by_default: bool = True,
+        snap_to_grid: bool = True,
+    ) -> str:
+        """Add a jumper symbol over IPC. Currently unimplemented (depends on
+        the symbol-IPC work that gates ``sch_add_symbol``)."""
+        del x_mm, y_mm, pins, open_by_default, snap_to_grid
+        raise NotImplementedError(
+            "sch_add_jumper places a Jumper:* symbol, which depends on the "
+            "same SchematicSymbolInstance IPC work as sch_add_symbol. The "
+            "file-edit fallback was removed by design (2026-05-22)."
+        )
+
+    @mcp.tool()
+    def sch_update_properties(reference: str, field: str, value: str) -> str:
+        """Update a property on a placed symbol."""
+        try:
+            with _hardening_tool_context("sch_update_properties"):
+                result = update_symbol_property(reference, field, value)
+        except hardening.HardeningError as exc:
+            return _hardening_error_response(exc)
+        return f"{result}\n{_reload_schematic()}"
+
+    @mcp.tool()
+    def sch_move_symbol(
+        reference: str,
+        x_mm: float,
+        y_mm: float,
+        snap_to_grid: bool = True,
+    ) -> str:
+        """Move an existing symbol instance to a new absolute coordinate."""
+        payload = MoveSymbolInput(
+            reference=reference,
+            x_mm=x_mm,
+            y_mm=y_mm,
+            snap_to_grid=snap_to_grid,
+        )
+        target_x, target_y = _snap_point(payload.x_mm, payload.y_mm, payload.snap_to_grid)
+        snap_note = _snap_notice((payload.x_mm, payload.y_mm), (target_x, target_y))
+
+        def mutator(current: str) -> str:
+            match = _find_placed_symbol_block(current, payload.reference)
+            if match is None:
+                raise ValueError(f"Reference '{payload.reference}' was not found in the schematic.")
+            block, start, end, parsed = match
+            shifted = _shift_symbol_block(
+                block,
+                dx_mm=target_x - float(parsed["x"]),
+                dy_mm=target_y - float(parsed["y"]),
+            )
+            return current[:start] + shifted + current[end:]
+
+        try:
+            with _hardening_tool_context("sch_move_symbol"):
+                transactional_write(mutator)
+        except hardening.HardeningError as exc:
+            return _hardening_error_response(exc)
+        except ValueError as exc:
+            return str(exc)
+
+        result = _reload_schematic()
+        lines = [
+            result,
+            f"Moved symbol '{payload.reference}' to ({target_x:.2f}, {target_y:.2f}) mm.",
+        ]
+        if snap_note:
+            lines.append(snap_note)
+        return _attach_snap_warning("\n".join(lines), payload.snap_to_grid)
+
+    @mcp.tool()
+    def sch_set_field_position(
+        reference: str,
+        field: str,
+        x_mm: float | None = None,
+        y_mm: float | None = None,
+        angle: int | None = None,
+        justify: str | None = None,
+        hidden: bool | None = None,
+        relative: bool = False,
+        unit: int | None = None,
+    ) -> str:
+        """Move, rotate, justify or hide one text field of a placed symbol, over IPC.
+
+        Only the field's text moves: the symbol, its pins and its wires stay where they
+        are. Works on the active sheet (see sch_set_active_sheet). Nothing is saved until
+        sch_save().
+
+        Args:
+            reference: Reference designator of the placed symbol, e.g. "R71".
+            field: "Reference", "Value", "Footprint", "Datasheet", "Description" or a
+                user property name; case is ignored.
+            x_mm: Where the text is drawn, in sheet coordinates (mm). Give with y_mm.
+            y_mm: See x_mm.
+            angle: 0 or 90, in the symbol's own frame: on a symbol turned 90 degrees,
+                0 draws vertically.
+            justify: "left", "right" or "center", optionally followed by "top",
+                "bottom" or "center", e.g. "left bottom".
+            hidden: True hides the field, False shows it.
+            relative: x_mm/y_mm are offsets from the symbol's origin instead.
+            unit: For a multi-unit part whose units share the reference, which unit's
+                field to change (each unit has its own fields).
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            route_schematic_set_field_position,
+        )
+
+        try:
+            done = route_schematic_set_field_position(
+                reference,
+                field,
+                x_mm=x_mm,
+                y_mm=y_mm,
+                angle=angle,
+                justify=justify,
+                hidden=hidden,
+                relative=relative,
+                unit=unit,
+            )
+        except (SchematicIPCRequiredError, ValueError) as exc:
+            return f"Field not changed: {exc}"
+        state = "shown" if done["visible"] else "hidden"
+        return (
+            f"{done['reference']}.{done['field']} on sheet {done['sheet']} is now at "
+            f"({done['x_mm']:.2f}, {done['y_mm']:.2f}) mm, angle {done['angle']:g} "
+            f"(symbol frame), {state}. "
+            f"{SCH_IPC_PERSISTENCE_HINT}"
+        )
+
+    @mcp.tool()
+    def sch_delete_wire(wire_id: str) -> str:
+        """Remove a specific wire segment using its UUID or unique UUID prefix."""
+        payload = DeleteWireInput(wire_id=wire_id)
+        sch_file = _get_schematic_file()
+        current = sch_file.read_text(encoding="utf-8", errors="ignore")
+        wire_records = _extract_wires(current)
+        matches = [
+            wire
+            for wire in wire_records
+            if wire.get("uuid") and _wire_id_matches(str(wire["uuid"]), payload.wire_id)
+        ]
+        if not matches:
+            return f"Wire '{payload.wire_id}' was not found in the active schematic."
+        if len(matches) > 1:
+            matching_ids = ", ".join(str(wire["uuid"]) for wire in matches[:5])
+            return (
+                f"Wire identifier '{payload.wire_id}' is ambiguous. Matching UUIDs: {matching_ids}"
+            )
+
+        target = matches[0]
+        target_signature = _wire_signature(
+            target["x1"],
+            target["y1"],
+            target["x2"],
+            target["y2"],
+        )
+
+        def mutator(current_text: str) -> str:
+            pieces: list[str] = []
+            cursor = 0
+            last = 0
+            removed = False
+            while cursor < len(current_text):
+                if current_text[cursor:].startswith("(wire"):
+                    block, length = _extract_block(current_text, cursor)
+                    parsed = _parse_wire_block(block) if block else None
+                    if parsed is not None:
+                        signature = _wire_signature(
+                            parsed["x1"],
+                            parsed["y1"],
+                            parsed["x2"],
+                            parsed["y2"],
+                        )
+                        parsed_uuid = str(parsed.get("uuid", ""))
+                        if (
+                            signature == target_signature
+                            and parsed_uuid
+                            and _wire_id_matches(parsed_uuid, str(target["uuid"]))
+                        ):
+                            pieces.append(current_text[last:cursor])
+                            cursor += length
+                            last = cursor
+                            removed = True
+                            continue
+                cursor += 1
+            pieces.append(current_text[last:])
+            if not removed:
+                raise ValueError(f"Wire '{payload.wire_id}' could not be removed.")
+            return "".join(pieces)
+
+        try:
+            with _hardening_tool_context("sch_delete_wire"):
+                transactional_write(mutator)
+        except hardening.HardeningError as exc:
+            return _hardening_error_response(exc)
+        except ValueError as exc:
+            return str(exc)
+        return (
+            f"{_reload_schematic()}\n"
+            f"Deleted wire '{target['uuid']}' from "
+            f"({_fmt_mm(target['x1'])}, {_fmt_mm(target['y1'])}) to "
+            f"({_fmt_mm(target['x2'])}, {_fmt_mm(target['y2'])})."
+        )
+
+    @mcp.tool()
+    def sch_save() -> str:
+        """Save the active schematic to disk via IPC SaveDocument.
+
+        Persists everything placed via sch_add_* tools (the live IPC
+        session) to the .kicad_sch file. Without this, changes are lost
+        when eeschema closes.
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SchematicIPCRequiredError,
+            route_schematic_save,
+        )
+
+        try:
+            return route_schematic_save()
+        except SchematicIPCRequiredError as exc:
+            return f"sch_save requires live IPC: {exc}"
+
+    @mcp.tool()
+    def sch_clear_all() -> str:
+        """Delete every schematic item in the active session via IPC.
+
+        Wipes symbols, wires, labels, junctions, no-connects, textboxes,
+        and text. Useful for "nuke and rebuild" workflows. Operates on
+        the live eeschema session; unsaved until ``sch_save()``.
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            route_schematic_clear_all,
+        )
+
+        try:
+            counts = route_schematic_clear_all()
+        except SchematicIPCRequiredError as exc:
+            return f"sch_clear_all requires live IPC: {exc}"
+
+        total = counts.pop("_total", 0)
+        if total == 0:
+            return "Schematic is already empty (nothing to delete)."
+        breakdown = ", ".join(f"{v} {k}" for k, v in counts.items() if v)
+        return f"Cleared {total} items via IPC ({breakdown}). {SCH_IPC_PERSISTENCE_HINT}"
+
+    @mcp.tool()
+    def sch_delete_items(
+        wires: list[list[float]] | None = None,
+        labels: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Delete wires and labels on the active sheet, over IPC.
+
+        Each item is named by where it is, as it was given to sch_draw. Nothing is
+        saved until sch_save().
+
+        Args:
+            wires: ``[x1, y1, x2, y2]`` each, in mm; either direction matches.
+            labels: ``{"name", "x", "y"}`` each; local and hierarchical labels match.
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            get_active_sheet,
+            route_schematic_delete_items,
+        )
+
+        try:
+            done = route_schematic_delete_items(wires, labels)
+        except SchematicIPCRequiredError as exc:
+            return f"Nothing deleted: {exc}"
+        lines = [
+            f"Deleted {done['wires']} wire(s) and {done['labels']} label(s) on sheet "
+            f"{get_active_sheet() or '/'}. {SCH_IPC_PERSISTENCE_HINT}"
+        ]
+        if done["missing"]:
+            lines.append("Not found: " + "; ".join(done["missing"]))
+        if done.get("failed"):
+            lines.append("Not deleted: " + "; ".join(done["failed"]))
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def sch_delete_symbol(reference: str) -> str:
+        """Remove a placed symbol and any directly attached wire segments."""
+        payload = DeleteSymbolInput(reference=reference)
+
+        # Try the live IPC delete path first. This is the only way to see
+        # items that were placed via sch_add_* but never saved to disk —
+        # the file-based fallback below sees only persisted items.
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            route_schematic_delete_by_reference,
+        )
+
+        ipc_unavailable_reason: str | None = None
+        try:
+            symbols, _wires = route_schematic_delete_by_reference(payload.reference)
+            if symbols > 0:
+                return (
+                    f"Deleted {symbols} symbol(s) for '{payload.reference}' via IPC. "
+                    f"{SCH_IPC_PERSISTENCE_HINT}"
+                )
+            # IPC reachable but reference not in the live session — fall
+            # through to file path in case the symbol exists on disk only.
+        except SchematicIPCRequiredError as exc:
+            ipc_unavailable_reason = str(exc)
+
+        removed_wire_count = 0
+        removed_symbol_count = 0
+
+        def mutator(current: str) -> str:
+            nonlocal removed_symbol_count, removed_wire_count
+
+            matches = _find_placed_symbol_blocks(current, payload.reference)
+            if not matches:
+                raise ValueError(f"Reference '{payload.reference}' was not found in the schematic.")
+            removed_symbol_count = len(matches)
+            connection_points = {
+                point for _, _, _, parsed in matches for point in _symbol_connection_points(parsed)
+            }
+
+            pieces: list[str] = []
+            cursor = 0
+            last = 0
+            while cursor < len(current):
+                if current[cursor:].startswith("(symbol"):
+                    block, length = _extract_block(current, cursor)
+                    parsed = _parse_symbol_block(block) if block else None
+                    if parsed is not None and parsed["reference"] == payload.reference:
+                        pieces.append(current[last:cursor])
+                        cursor += length
+                        last = cursor
+                        continue
+                if current[cursor:].startswith("(wire"):
+                    block, length = _extract_block(current, cursor)
+                    parsed_wire = _parse_wire_block(block) if block else None
+                    if parsed_wire is not None:
+                        start = _coord_pair_key(parsed_wire["x1"], parsed_wire["y1"])
+                        end = _coord_pair_key(parsed_wire["x2"], parsed_wire["y2"])
+                        if start in connection_points or end in connection_points:
+                            removed_wire_count += 1
+                            pieces.append(current[last:cursor])
+                            cursor += length
+                            last = cursor
+                            continue
+                cursor += 1
+            pieces.append(current[last:])
+            return "".join(pieces)
+
+        try:
+            with _hardening_tool_context("sch_delete_symbol"):
+                transactional_write(mutator)
+        except hardening.HardeningError as exc:
+            return _hardening_error_response(exc)
+        except ValueError as exc:
+            msg = str(exc)
+            if ipc_unavailable_reason is not None:
+                # IPC was tried first and failed (gate closed); surface
+                # both so the caller knows neither path saw the symbol.
+                msg = f"{msg} (IPC delete also unavailable: {ipc_unavailable_reason})"
+            return msg
+
+        return (
+            f"{_reload_schematic()}\n"
+            f"Deleted {removed_symbol_count} symbol block(s) for '{payload.reference}' "
+            f"and {removed_wire_count} directly connected wire(s)."
+        )

@@ -173,7 +173,7 @@ async def main():
     reloaded = text(await server.call_tool("dev_reload_tools", {}))
     assert "Reloaded." in reloaded, reloaded
     live_fn = server._tool_manager._tools["sch_draw"].fn
-    current = sys.modules["kicad_mcp.tools.schematic"]
+    current = sys.modules["kicad_mcp.tools.schematic_add_tools"]
     assert live_fn.__globals__ is current.__dict__, "second reload left stale tools in place"
     print("RELOAD-OK")
 

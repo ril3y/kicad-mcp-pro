@@ -25,8 +25,10 @@ async def test_sch_draw_places_everything_and_numbers_power_symbols(
         created.extend(items)
         return "ok"
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", fake_place)
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", fake_create)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", fake_place
+    )
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", fake_create)
     server = build_server("full")
 
     result = await call_tool_text(
@@ -65,9 +67,12 @@ async def test_sch_draw_stops_at_the_first_part_that_cannot_be_placed(
     def failing_place(**kwargs: Any) -> str:  # noqa: ANN401
         raise RuntimeError("Symbol not found")
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", failing_place)
     monkeypatch.setattr(
-        "kicad_mcp.tools.schematic.route_schematic_create", lambda items: created.extend(items)
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", failing_place
+    )
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_create",
+        lambda items: created.extend(items),
     )
     server = build_server("full")
 
@@ -96,8 +101,10 @@ def _recording(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
         created.extend(items)
         return "ok"
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", fake_place)
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", fake_create)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", fake_place
+    )
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", fake_create)
     return placed, created
 
 
@@ -148,7 +155,9 @@ async def test_sch_draw_reports_exactly_what_was_placed_when_it_stops(
         placed.append(kwargs)
         return f"Placed. KIID=id-{kwargs['reference']}. hint"
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", place_then_fail)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", place_then_fail
+    )
     server = build_server("full")
     result = await call_tool_text(
         server,
@@ -174,7 +183,7 @@ async def test_sch_draw_passes_on_a_verification_warning(
 ) -> None:
     _recording(monkeypatch)
     monkeypatch.setattr(
-        "kicad_mcp.tools.schematic.route_schematic_create",
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_create",
         lambda items: "Added 1 schematic item(s) via IPC, but post-write verification failed: x",
     )
     server = build_server("full")
@@ -198,7 +207,7 @@ async def test_sch_draw_lists_what_kicad_created_when_it_refuses_part_of_a_batch
             requested=2,
         )
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", partly)
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", partly)
     server = build_server("full")
     result = await call_tool_text(
         server,
@@ -220,7 +229,7 @@ async def test_sch_draw_says_the_outcome_is_unknown_when_kicad_stops_answering(
     def silent(items: list[Any]) -> str:
         raise TimeoutError("no reply from KiCad")
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", silent)
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", silent)
     server = build_server("full")
     result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
     assert "may or may not" in result
@@ -238,7 +247,7 @@ async def test_sch_draw_says_nothing_was_sent_when_the_gate_is_closed(
     def closed(items: list[Any]) -> str:
         raise SchematicIPCRequiredError("eeschema is not open")
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", closed)
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", closed)
     server = build_server("full")
     result = await call_tool_text(server, "sch_draw", {"wires": [[0, 0, 2.54, 0]]})
     assert "No wires, junctions, labels or no-connects were drawn" in result
@@ -257,7 +266,9 @@ async def test_sch_draw_counts_a_symbol_placed_without_its_fields(
             "Placed but fields unconfirmed", placed_id="K-9", reference="R1"
         )
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", placed_badly)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", placed_badly
+    )
     server = build_server("full")
     result = await call_tool_text(
         server,
@@ -280,7 +291,7 @@ async def test_sch_draw_treats_an_empty_create_reply_as_unknown(
             "KiCad confirmed 0 of 2", created_ids=[], failures=[], requested=2
         )
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", empty)
+    monkeypatch.setattr("kicad_mcp.tools.schematic_add_tools.route_schematic_create", empty)
     server = build_server("full")
     result = await call_tool_text(
         server,
@@ -303,7 +314,9 @@ async def test_sch_draw_treats_an_unreadable_placement_reply_as_unknown(
     def unreadable(**kwargs: Any) -> str:  # noqa: ANN401
         raise SymbolPlacementUnconfirmedError("reply held no symbol")
 
-    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", unreadable)
+    monkeypatch.setattr(
+        "kicad_mcp.tools.schematic_add_tools.route_schematic_place_symbol", unreadable
+    )
     server = build_server("full")
     result = await call_tool_text(
         server,
