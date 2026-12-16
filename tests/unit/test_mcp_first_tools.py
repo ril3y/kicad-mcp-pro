@@ -500,6 +500,32 @@ def test_parse_ses_refuses_what_it_cannot_read_exactly(
         parse_ses(text)
 
 
+def test_parse_ses_makes_one_via_per_position() -> None:
+    from kicad_mcp.utils.freerouting import parse_ses
+
+    library = (
+        '(padstack "Via[0-1]_600:200_um" (shape (circle F.Cu 6000 0 0))'
+        " (shape (circle B.Cu 6000 0 0)))"
+    )
+    body = '(via "Via[0-1]_600:200_um" 0 0 10000 20000 (type protect))'
+    _tracks, vias = parse_ses(_SES.format(library=library, body=body))
+    assert [(via["x"], via["y"]) for via in vias] == [(0.0, 0.0), (1.0, -2.0)]
+
+    with pytest.raises(ValueError, match="coordinate"):
+        parse_ses(_SES.format(library=library, body='(via "Via[0-1]_600:200_um" 0 0 10000)'))
+
+
+def test_parse_ses_refuses_a_via_with_different_sizes_per_layer() -> None:
+    from kicad_mcp.utils.freerouting import parse_ses
+
+    library = (
+        '(padstack "Via[0-1]_600:200_um" (shape (circle F.Cu 6000 0 0))'
+        " (shape (circle B.Cu 4000 0 0)))"
+    )
+    with pytest.raises(ValueError, match="different sizes"):
+        parse_ses(_SES.format(library=library, body='(via "Via[0-1]_600:200_um" 0 0)'))
+
+
 def test_parse_ses_refuses_unknown_units() -> None:
     from kicad_mcp.utils.freerouting import parse_ses
 
@@ -628,6 +654,18 @@ async def test_import_routes_builds_through_vias_and_refuses_partial_spans(
     assert result.startswith("Routes not imported")
     assert "In1.Cu" in result
     assert created == []
+
+    for shapes in (
+        "(shape (circle Bogus.Cu 4000 0 0))",
+        through + " (shape (circle Bogus.Cu 4000 0 0))",
+    ):
+        (routing / "badvia.ses").write_text(session(shapes), encoding="utf-8")
+        result = await call_tool_text(
+            server, "pcb_import_routes", {"ses_path": "output/routing/badvia.ses"}
+        )
+        assert result.startswith("Routes not imported"), result
+        assert "Bogus.Cu" in result
+        assert created == []
 
     (routing / "badlayer.ses").write_text(session(through, "Nowhere.Cu"), encoding="utf-8")
     result = await call_tool_text(

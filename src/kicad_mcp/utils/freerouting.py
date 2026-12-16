@@ -477,7 +477,7 @@ def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not shapes:
             raise ValueError(f"via padstack {padstack_id!r} has no shapes")
         layers: list[str] = []
-        diameter = 0.0
+        diameters: set[float] = set()
         for shape in shapes:
             circle = _ses_find(shape, "circle")
             if not circle or len(circle[0]) < 3:
@@ -485,8 +485,14 @@ def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                     f"via padstack {padstack_id!r} is not a circle; only round vias can be imported"
                 )
             layers.append(str(circle[0][1]))
-            diameter = diameter or float(circle[0][2]) / per_mm
-        return round(diameter, 4), round(_ses_via_drill_mm(padstack_id), 4), layers
+            diameters.add(round(float(circle[0][2]) / per_mm, 4))
+        if len(diameters) != 1:
+            sizes = ", ".join(f"{size:g}" for size in sorted(diameters))
+            raise ValueError(
+                f"via padstack {padstack_id!r} has different sizes on different layers "
+                f"({sizes} mm); only vias of one size can be imported"
+            )
+        return diameters.pop(), round(_ses_via_drill_mm(padstack_id), 4), layers
 
     tracks: list[dict[str, Any]] = []
     vias: list[dict[str, Any]] = []
@@ -518,17 +524,28 @@ def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                             }
                         )
             for via in _ses_find(net, "via"):
-                if len(via) < 4:
-                    raise ValueError(f"net {name}: a via has no position")
+                # (via padstack x1 y1 [x2 y2 ...] [(sub-lists)]): one via per position,
+                # as KiCad's own import makes them.
+                coords: list[float] = []
+                for value in via[2:]:
+                    if isinstance(value, list):
+                        break
+                    coords.append(float(value))
+                if not coords or len(coords) % 2:
+                    raise ValueError(
+                        f"net {name}: a via has {len(coords)} coordinate value(s); it needs "
+                        "x y pairs"
+                    )
                 diameter, drill, layers = via_geometry(str(via[1]))
-                vias.append(
-                    {
-                        "net": name,
-                        "x": round(float(via[2]) / per_mm, 4),
-                        "y": round(-float(via[3]) / per_mm, 4),
-                        "diameter": diameter,
-                        "drill": drill,
-                        "layers": layers,
-                    }
-                )
+                for x, y in zip(coords[0::2], coords[1::2], strict=True):
+                    vias.append(
+                        {
+                            "net": name,
+                            "x": round(x / per_mm, 4),
+                            "y": round(-y / per_mm, 4),
+                            "diameter": diameter,
+                            "drill": drill,
+                            "layers": list(layers),
+                        }
+                    )
     return tracks, vias

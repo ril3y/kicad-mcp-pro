@@ -4665,6 +4665,16 @@ def register(mcp: FastMCP) -> None:
                 if net is None:
                     continue
                 layers = [str(layer) for layer in entry["layers"]]
+                for layer in layers:
+                    # "signal" is Specctra's name for every signal layer.
+                    canonical = layer.replace(".", "_")
+                    if layer != "signal" and not (
+                        canonical in CANONICAL_LAYER_NAMES and canonical.endswith("_Cu")
+                    ):
+                        raise ValueError(
+                            f"the via at ({entry['x']}, {entry['y']}) mm on net "
+                            f"{entry['net']} has a pad on {layer}, which is not a copper layer"
+                        )
                 # One shape means the same pad on every layer; otherwise the shapes
                 # must reach both outer layers. Blind and buried spans are refused.
                 if len(layers) > 1 and not {"F.Cu", "B.Cu"} <= set(layers):
