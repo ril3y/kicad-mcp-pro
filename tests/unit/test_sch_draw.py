@@ -205,8 +205,8 @@ async def test_sch_draw_lists_what_kicad_created_when_it_refuses_part_of_a_batch
         "sch_draw",
         {"wires": [[0, 0, 2.54, 0]], "labels": [{"name": "A", "x": 0, "y": 0}]},
     )
-    assert "KiCad created 1 of 2" in result
-    assert "w-1" in result
+    assert "KiCad confirmed 1 (ids: w-1), refused 1" in result
+    assert "no answer" not in result
     assert "item 2 (LocalLabel)" in result
     assert "No wires" not in result
 
@@ -265,3 +265,50 @@ async def test_sch_draw_counts_a_symbol_placed_without_its_fields(
         {"symbols": [{"library": "Device", "symbol": "R", "ref": "R1", "x": 0, "y": 0}]},
     )
     assert "Already placed: R1 (K-9)" in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_treats_an_empty_create_reply_as_unknown(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
+
+    _recording(monkeypatch)
+
+    def empty(items: list[Any]) -> str:
+        raise SchematicCreateIncompleteError(
+            "KiCad confirmed 0 of 2", created_ids=[], failures=[], requested=2
+        )
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_create", empty)
+    server = build_server("full")
+    result = await call_tool_text(
+        server,
+        "sch_draw",
+        {"wires": [[0, 0, 2.54, 0]], "labels": [{"name": "A", "x": 0, "y": 0}]},
+    )
+    assert "gave no answer for 2" in result
+    assert "check the sheet" in result
+    assert "Do not run the whole batch again" in result
+
+
+@pytest.mark.anyio
+async def test_sch_draw_treats_an_unreadable_placement_reply_as_unknown(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacementUnconfirmedError
+
+    _recording(monkeypatch)
+
+    def unreadable(**kwargs: Any) -> str:  # noqa: ANN401
+        raise SymbolPlacementUnconfirmedError("reply held no symbol")
+
+    monkeypatch.setattr("kicad_mcp.tools.schematic.route_schematic_place_symbol", unreadable)
+    server = build_server("full")
+    result = await call_tool_text(
+        server,
+        "sch_draw",
+        {"symbols": [{"library": "Device", "symbol": "R", "ref": "R1", "x": 0, "y": 0}]},
+    )
+    assert "R1 may or may not have been placed" in result
+    assert "Do not run the whole batch again" in result

@@ -110,6 +110,11 @@ class SchematicCreateIncompleteError(ApiError):
         self.failures = failures
         self.requested = requested
 
+    @property
+    def unanswered(self) -> int:
+        """Items KiCad gave no result for: they may or may not have been created."""
+        return max(0, self.requested - len(self.created_ids) - len(self.failures))
+
 
 def _created_id(result: ItemCreationResult, sent: Message) -> str:
     """The KIID of a created item, read back as the type that was sent ("" if not)."""

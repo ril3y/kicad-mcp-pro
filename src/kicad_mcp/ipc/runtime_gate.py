@@ -126,6 +126,14 @@ class SymbolPlacedButNotUpdatedError(RuntimeError):
         self.reference = reference
 
 
+class SymbolPlacementUnconfirmedError(RuntimeError):
+    """KiCad accepted a placement but its reply did not show the placed symbol.
+
+    KiCad commits the placement before it builds the reply, so the symbol is probably
+    on the sheet; it cannot be named, so the sheet must be checked before retrying.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Version detection
 # ---------------------------------------------------------------------------
@@ -1040,8 +1048,11 @@ def route_schematic_place_symbol(
         response = client.send(place, PlaceFromLibraryResponse)
     placed = SchematicSymbolInstance()
     if not response.item.Unpack(placed):
-        raise ApiError(
-            "Could not unpack the placed symbol from the PlaceSymbolFromLibrary response"
+        raise SymbolPlacementUnconfirmedError(
+            f"KiCad accepted placing {library}:{symbol_name}"
+            f"{' as ' + reference if reference else ''} at ({x_mm:.2f}, {y_mm:.2f}) mm, but "
+            "its reply did not include the placed symbol, so the placement is unconfirmed. "
+            "It is probably on the sheet: check before placing it again."
         )
 
     changed = False
@@ -2040,6 +2051,7 @@ __all__ = (
     "route_schematic_delete_by_reference",
     "route_schematic_place_symbol",
     "SymbolPlacedButNotUpdatedError",
+    "SymbolPlacementUnconfirmedError",
     "route_schematic_save",
 )
 

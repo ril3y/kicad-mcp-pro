@@ -3944,6 +3944,7 @@ def register(mcp: FastMCP) -> None:
         from kicad_mcp.ipc.runtime_gate import (
             SchematicIPCRequiredError,
             SymbolPlacedButNotUpdatedError,
+            SymbolPlacementUnconfirmedError,
         )
         from kicad_mcp.ipc.schematic import SchematicCreateIncompleteError
 
@@ -3971,6 +3972,14 @@ def register(mcp: FastMCP) -> None:
             except SymbolPlacedButNotUpdatedError as exc:
                 placed.append(f"{exc.reference} ({exc.placed_id})")
                 return stopped(what, exc, not_drawn)
+            except SymbolPlacementUnconfirmedError as exc:
+                return stopped(
+                    what,
+                    exc,
+                    f"{label} may or may not have been placed; check the sheet for it. "
+                    + not_drawn,
+                    changed=True,
+                )
             except (SchematicIPCRequiredError, ApiError, ValueError) as exc:
                 # KiCad refused it, or it was never sent.
                 return stopped(what, exc, not_drawn)
@@ -3991,15 +4000,27 @@ def register(mcp: FastMCP) -> None:
             try:
                 outcome = route_schematic_create(protos)
             except SchematicCreateIncompleteError as exc:
-                # KiCad keeps the items it accepted even when it refuses others.
+                # KiCad keeps the items it accepted even when it refuses others, and
+                # an item it gave no result for may or may not be on the sheet.
                 ids = ", ".join(i or "id unknown" for i in exc.created_ids) or "none"
-                refused = "; ".join(exc.failures) or "no reason given"
+                summary = (
+                    f"Of {exc.requested} wire/junction/label/no-connect item(s), KiCad "
+                    f"confirmed {len(exc.created_ids)} (ids: {ids}), refused "
+                    f"{len(exc.failures)}"
+                )
+                if exc.unanswered:
+                    summary += (
+                        f", and gave no answer for {exc.unanswered}; check the sheet before "
+                        "sending them again"
+                    )
+                summary += "."
+                if exc.failures:
+                    summary += f" Refused: {'; '.join(exc.failures)}."
                 return stopped(
                     what,
                     exc,
-                    f"KiCad created {len(exc.created_ids)} of {exc.requested} wire/junction/"
-                    f"label/no-connect item(s) (ids: {ids}). Refused: {refused}.",
-                    changed=bool(exc.created_ids),
+                    summary,
+                    changed=bool(exc.created_ids) or bool(exc.unanswered),
                 )
             except SchematicIPCRequiredError as exc:
                 return stopped(what, exc, not_drawn)

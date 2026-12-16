@@ -941,8 +941,12 @@ def test_route_place_symbol_update_that_never_answers_names_the_placed_symbol() 
 
 
 def test_route_place_symbol_empty_response_raises() -> None:
+    from kicad_mcp.ipc.runtime_gate import SymbolPlacementUnconfirmedError
+
+    # KiCad commits the placement before it packs the reply, so an empty reply means
+    # the symbol is probably on the sheet: that is unconfirmed, not refused.
     client = _open_place_client(PlaceFromLibraryResponse())
-    with pytest.raises(ApiError, match="unpack"):
+    with pytest.raises(SymbolPlacementUnconfirmedError, match="unconfirmed"):
         route_schematic_place_symbol(
             library="Device",
             symbol_name="R",
