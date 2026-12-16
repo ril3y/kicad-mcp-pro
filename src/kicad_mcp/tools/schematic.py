@@ -4458,6 +4458,8 @@ def register(mcp: FastMCP) -> None:
         ]
         if done["missing"]:
             lines.append("Not found: " + "; ".join(done["missing"]))
+        if done.get("failed"):
+            lines.append("Not deleted: " + "; ".join(done["failed"]))
         return "\n".join(lines)
 
     @mcp.tool()

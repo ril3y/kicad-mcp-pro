@@ -85,7 +85,6 @@ def test_delete_items_matches_wires_and_labels_by_position(
 ) -> None:
     """sch_delete_items: wires match in either direction; misses are reported."""
     from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
-        DeleteItemsResponse,
         GetItemsResponse,
         GetOpenDocumentsResponse,
     )
@@ -95,6 +94,7 @@ def test_delete_items_matches_wires_and_labels_by_position(
 
     wire = sch_types.SchematicLine()
     wire.id.value = "wire-1"
+    wire.type = sch_types.SchematicLineType.SLT_WIRE
     wire.start.x_nm, wire.start.y_nm = 10_160_000, 20_320_000
     wire.end.x_nm, wire.end.y_nm = 30_480_000, 20_320_000
     label = sch_types.LocalLabel()
@@ -122,7 +122,7 @@ def test_delete_items_matches_wires_and_labels_by_position(
                         reply.items.append(packed)
                 return reply
             deleted.extend(item.value for item in command.item_ids)  # type: ignore[attr-defined]
-            return DeleteItemsResponse()
+            return _confirm_all(command)
 
     monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
     done = runtime_gate.route_schematic_delete_items(
@@ -253,3 +253,138 @@ def test_unique_short_name_still_selects_nested_sheet() -> None:
     runtime_gate.set_active_sheet("b")
     target = runtime_gate._target_document(_NestedClient(), [_document()])
     assert [p.value for p in target.sheet_path.path] == ["root-id", "B-id"]
+
+
+def _confirm_all(command: object) -> object:
+    """A DeleteItemsResponse confirming every requested id, as KiCad answers."""
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    reply = DeleteItemsResponse()
+    reply.status = ItemRequestStatus.IRS_OK
+    for item_id in command.item_ids:  # type: ignore[attr-defined]
+        result = reply.deleted_items.add()
+        result.id.value = item_id.value
+        result.status = ItemDeletionStatus.IDS_OK
+    return reply
+
+
+def _line(kiid: str, kind: int, x1: float, y1: float, x2: float, y2: float) -> object:
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    line = sch_types.SchematicLine()
+    line.id.value = kiid
+    line.type = kind  # type: ignore[assignment]
+    line.start.x_nm, line.start.y_nm = int(x1 * 1e6), int(y1 * 1e6)
+    line.end.x_nm, line.end.y_nm = int(x2 * 1e6), int(y2 * 1e6)
+    return line
+
+
+class _LinesClient(_HierarchyClient):
+    """Answers GetItems for lines with the given items; DeleteItems via ``reply``."""
+
+    def __init__(self, lines: list[object], reply: object = None) -> None:
+        self.lines = lines
+        self.reply = reply or _confirm_all
+        self.deleted: list[str] = []
+
+    def send(self, command: object, response_cls: type) -> object:
+        from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+            GetItemsResponse,
+            GetOpenDocumentsResponse,
+        )
+        from kicad_mcp.ipc._master_client import MasterAny
+
+        name = type(command).__name__
+        if name == "GetSchematicHierarchy":
+            return super().send(command, response_cls)
+        if name == "GetOpenDocuments":
+            reply = GetOpenDocumentsResponse()
+            reply.documents.add().CopyFrom(_document())
+            return reply
+        if name == "GetItems":
+            reply = GetItemsResponse()
+            for item in self.lines:
+                packed = MasterAny()
+                packed.Pack(item)
+                reply.items.append(packed)
+            return reply
+        self.deleted.extend(item.value for item in command.item_ids)  # type: ignore[attr-defined]
+        return self.reply(command)  # type: ignore[operator]
+
+
+def test_delete_items_never_deletes_a_bus_or_graphic_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import SchematicLineType
+
+    bus = _line("bus-1", SchematicLineType.SLT_BUS, 1, 2, 3, 4)
+    graphic = _line("gfx-1", SchematicLineType.SLT_GRAPHIC, 1, 2, 3, 4)
+    client = _LinesClient([bus, graphic])
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    done = runtime_gate.route_schematic_delete_items(
+        wires=[[1, 2, 3, 4], [3, 4, 1, 2]], kicad_factory=lambda: client
+    )
+
+    assert client.deleted == []
+    assert done["wires"] == 0
+    assert len(done["missing"]) == 2
+
+
+def test_delete_items_sends_and_counts_a_wire_once_when_named_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import SchematicLineType
+
+    client = _LinesClient([_line("w-1", SchematicLineType.SLT_WIRE, 1, 2, 3, 4)])
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    done = runtime_gate.route_schematic_delete_items(
+        wires=[[1, 2, 3, 4], [3, 4, 1, 2]], kicad_factory=lambda: client
+    )
+
+    assert client.deleted == ["w-1"]
+    assert done["wires"] == 1
+
+
+def test_delete_items_counts_only_what_kicad_confirms(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import SchematicLineType
+
+    def stale_second(command: object) -> object:
+        reply = DeleteItemsResponse()
+        reply.status = ItemRequestStatus.IRS_OK
+        for index, item_id in enumerate(command.item_ids):  # type: ignore[attr-defined]
+            result = reply.deleted_items.add()
+            result.id.value = item_id.value
+            result.status = (
+                ItemDeletionStatus.IDS_OK if index == 0 else ItemDeletionStatus.IDS_NONEXISTENT
+            )
+        return reply
+
+    wires = [
+        _line("w-1", SchematicLineType.SLT_WIRE, 1, 2, 3, 4),
+        _line("w-2", SchematicLineType.SLT_WIRE, 5, 6, 7, 8),
+    ]
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    done = runtime_gate.route_schematic_delete_items(
+        wires=[[1, 2, 3, 4], [5, 6, 7, 8]], kicad_factory=lambda: _LinesClient(wires, stale_second)
+    )
+    assert done["wires"] == 1
+    assert done["failed"] == ["wire (5, 6) - (7, 8): IDS_NONEXISTENT"]
+
+    empty = runtime_gate.route_schematic_delete_items(
+        wires=[[1, 2, 3, 4]],
+        kicad_factory=lambda: _LinesClient(wires, lambda command: DeleteItemsResponse()),
+    )
+    assert empty["wires"] == 0
+    assert empty["failed"] == ["wire (1, 2) - (3, 4): not confirmed by KiCad"]

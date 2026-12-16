@@ -1690,9 +1690,12 @@ def route_schematic_delete_items(
 ) -> dict[str, Any]:
     """Delete wires and labels on the active sheet, each named by where it is.
 
-    ``wires`` are ``[x1, y1, x2, y2]`` in mm, either direction. ``labels`` are
-    ``{"name", "x", "y"}``; local and hierarchical labels both match. Returns the
-    counts deleted and the entries that matched nothing.
+    ``wires`` are ``[x1, y1, x2, y2]`` in mm, either direction; only wires match,
+    never buses or graphic lines. ``labels`` are ``{"name", "x", "y"}``; local and
+    hierarchical labels both match. An item named twice is deleted once.
+
+    Returns the counts KiCad confirmed as deleted, the entries that matched nothing
+    (``missing``) and the entries KiCad did not confirm (``failed``, with the reason).
     """
     ok, reason = check_ipc_gate(kicad_factory=kicad_factory)
     if not ok:
@@ -1709,8 +1712,12 @@ def route_schematic_delete_items(
         GetItemsResponse,
         GetOpenDocuments,
         GetOpenDocumentsResponse,
+        ItemDeletionStatus,
     )
-    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
+        DocumentType,
+        ItemRequestStatus,
+    )
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
         KOT_SCH_HIER_LABEL,
         KOT_SCH_LABEL,
@@ -1740,13 +1747,17 @@ def route_schematic_delete_items(
     def nm(value: float) -> int:
         return int(round(float(value) * 1_000_000))
 
-    delete = DeleteItems()
-    delete.header.document.CopyFrom(doc)
     missing: list[str] = []
-    wires_deleted = labels_deleted = 0
+    # id -> (kind, description); a dict so an item named twice is sent once
+    queued: dict[str, tuple[str, str]] = {}
 
     if wires:
-        existing = fetch(KOT_SCH_LINE, sch_types.SchematicLine)
+        # KOT_SCH_LINE also returns buses and graphic lines; only wires may match.
+        existing = [
+            line
+            for line in fetch(KOT_SCH_LINE, sch_types.SchematicLine)
+            if line.type == sch_types.SchematicLineType.SLT_WIRE
+        ]
         for x1, y1, x2, y2 in wires:
             ends = {(nm(x1), nm(y1)), (nm(x2), nm(y2))}
             hits = [
@@ -1754,11 +1765,11 @@ def route_schematic_delete_items(
                 for line in existing
                 if {(line.start.x_nm, line.start.y_nm), (line.end.x_nm, line.end.y_nm)} == ends
             ]
+            description = f"wire ({x1}, {y1}) - ({x2}, {y2})"
             if not hits:
-                missing.append(f"wire ({x1}, {y1}) - ({x2}, {y2})")
+                missing.append(description)
             for line in hits:
-                delete.item_ids.add().value = line.id.value
-                wires_deleted += 1
+                queued.setdefault(line.id.value, ("wire", description))
 
     if labels:
         existing_labels = fetch(KOT_SCH_LABEL, sch_types.LocalLabel) + fetch(
@@ -1772,15 +1783,39 @@ def route_schematic_delete_items(
                 if label.text.text == wanted["name"]
                 and (label.position.x_nm, label.position.y_nm) == at
             ]
+            description = f"label {wanted['name']!r} at ({wanted['x']}, {wanted['y']})"
             if not hits:
-                missing.append(f"label {wanted['name']!r} at ({wanted['x']}, {wanted['y']})")
+                missing.append(description)
             for label in hits:
-                delete.item_ids.add().value = label.id.value
-                labels_deleted += 1
+                queued.setdefault(label.id.value, ("label", description))
 
-    if wires_deleted or labels_deleted:
-        client.send(delete, DeleteItemsResponse)
-    return {"wires": wires_deleted, "labels": labels_deleted, "missing": missing}
+    counts = {"wire": 0, "label": 0}
+    failed: list[str] = []
+    if queued:
+        delete = DeleteItems()
+        delete.header.document.CopyFrom(doc)
+        for item_id in queued:
+            delete.item_ids.add().value = item_id
+        response = client.send(delete, DeleteItemsResponse)
+        confirmed = (
+            {result.id.value: result.status for result in response.deleted_items}
+            if response.status == ItemRequestStatus.IRS_OK
+            else {}
+        )
+        for item_id, (kind, description) in queued.items():
+            status = confirmed.get(item_id)
+            if status == ItemDeletionStatus.IDS_OK:
+                counts[kind] += 1
+            elif status is None:
+                failed.append(f"{description}: not confirmed by KiCad")
+            else:
+                failed.append(f"{description}: {ItemDeletionStatus.Name(status)}")
+    return {
+        "wires": counts["wire"],
+        "labels": counts["label"],
+        "missing": missing,
+        "failed": failed,
+    }
 
 
 def route_schematic_clear_all(
