@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -65,6 +66,42 @@ async def get_prompt_text(server: object, name: str, arguments: dict[str, object
     """Read an MCP prompt and normalize the returned text content."""
     result = await server.get_prompt(name, arguments)
     return tool_text([result.messages[0].content])
+
+
+LIVE_KICAD_ENV = "KICAD_MCP_TEST_LIVE_KICAD"
+
+
+@pytest.fixture(autouse=True)
+def no_live_kicad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let a test reach a KiCad that is running on this machine.
+
+    Tool tests point the server at a temporary project, but the IPC routes act on
+    whatever document the running eeschema/pcbnew has open, so an unguarded test run
+    edits and saves the user's real files. Every KiCad client (kipy, the schematic
+    master client, the version probe) connects through ``pynng`` ``dial``; only the
+    headless ``kicad-cli api-server`` sockets this test process started itself are
+    allowed. Set KICAD_MCP_TEST_LIVE_KICAD=1 to run against a live KiCad on purpose.
+    """
+    if os.environ.get(LIVE_KICAD_ENV) == "1":
+        return
+    import pynng
+
+    from kicad_mcp.ipc import headless
+
+    real_dial = pynng.Socket.dial
+
+    def guarded_dial(self: object, address: str, **kwargs: object) -> object:
+        own = headless._socket_dir  # noqa: SLF001 - this process's headless servers
+        path = Path(str(address).removeprefix("ipc://"))
+        if own is not None and path.parent == own:
+            return real_dial(self, address, **kwargs)  # type: ignore[arg-type]
+        raise pynng.exceptions.ConnectionRefused(
+            f"tests may not connect to a running KiCad ({address}); "
+            f"set {LIVE_KICAD_ENV}=1 to allow it",
+            6,
+        )
+
+    monkeypatch.setattr(pynng.Socket, "dial", guarded_dial)
 
 
 @pytest.fixture(autouse=True)
