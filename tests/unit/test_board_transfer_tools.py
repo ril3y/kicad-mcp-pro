@@ -227,3 +227,142 @@ def test_sheet_block_grows_to_hold_its_pins(monkeypatch: pytest.MonkeyPatch) -> 
     sent["update"].items[0].Unpack(updated)
     assert low[0][2] == pytest.approx(40.64 + 43.18)
     assert updated.size.y_nm == 43_180_000 + 2_540_000  # grown to hold the given position
+
+
+def _sheet_pin_client(block: Any, sent: dict[str, Any]) -> Any:  # noqa: ANN401
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetItemsResponse,
+        GetOpenDocumentsResponse,
+        UpdateItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
+        SchematicHierarchyResponse,
+    )
+    from kicad_mcp.ipc._master_client import MasterAny
+
+    class Client:
+        def send(self, command: Any, response_cls: Any) -> Any:  # noqa: ANN401
+            name = type(command).__name__
+            if name == "GetOpenDocuments":
+                reply = GetOpenDocumentsResponse()
+                reply.documents.add()
+                return reply
+            if name == "GetSchematicHierarchy":
+                reply = SchematicHierarchyResponse()
+                reply.top_level_sheets.add().path.path_human_readable = "/"
+                return reply
+            if name == "GetItems":
+                reply = GetItemsResponse()
+                packed = MasterAny()
+                packed.Pack(block)
+                reply.items.append(packed)
+                return reply
+            sent["update"] = command
+            return UpdateItemsResponse()
+
+    return Client
+
+
+def _block_with_left_pin_at(offset_mm: float) -> Any:  # noqa: ANN401
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    block = sch_types.SheetSymbol()
+    block.name_field.text.text = "Controller"
+    block.position.x_nm, block.position.y_nm = 100_000_000, 50_000_000
+    block.size.x_nm, block.size.y_nm = 20_000_000, 20_320_000
+    pin = block.pins.add()
+    pin.text.text = "A"
+    pin.side = sch_types.SHS_LEFT
+    pin.position.x_nm = 100_000_000
+    pin.position.y_nm = 50_000_000 + int(offset_mm * 1e6)
+    return block
+
+
+def test_automatic_sheet_pin_skips_an_occupied_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {}
+    # A sits in the second slot (5.08 mm); B must take the free first slot, not 5.08.
+    results = runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": "B", "side": "left"}, {"name": "C", "side": "left"}],
+        kicad_factory=_sheet_pin_client(_block_with_left_pin_at(5.08), sent),
+    )
+    offsets = {name: round(y - 50.0, 2) for name, _x, y, _added in results}
+    assert offsets == {"B": 2.54, "C": 7.62}
+
+
+def test_automatic_sheet_pin_skips_a_slot_taken_earlier_in_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    block = _block_with_left_pin_at(2.54)
+    del block.pins[:]
+    sent: dict[str, Any] = {}
+    results = runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": "A", "side": "left", "offset_mm": 2.54}, {"name": "B", "side": "left"}],
+        kicad_factory=_sheet_pin_client(block, sent),
+    )
+    offsets = {name: round(y - 50.0, 2) for name, _x, y, _added in results}
+    assert offsets == {"A": 2.54, "B": 5.08}
+    updated = sch_types.SheetSymbol()
+    sent["update"].items[0].Unpack(updated)
+    assert len({pin.position.y_nm for pin in updated.pins}) == 2
+
+
+def test_explicit_sheet_pin_on_an_occupied_position_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {}
+    with pytest.raises(ValueError, match="'B'.*already has pin 'A'"):
+        runtime_gate.route_schematic_add_sheet_pins(
+            "Controller",
+            [{"name": "B", "side": "left", "offset_mm": 5.08}],
+            kicad_factory=_sheet_pin_client(_block_with_left_pin_at(5.08), sent),
+        )
+    assert "update" not in sent
+
+
+def test_sheet_block_grows_to_the_lowest_allocated_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    # Existing pin low on the block at 17.78 mm (slot 7); seven new pins fill slots 1-6
+    # and then slot 8, so the block must reach 8 * 2.54 + 2.54 = 22.86 mm.
+    sent: dict[str, Any] = {}
+    runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": f"P{i}", "side": "left"} for i in range(7)],
+        kicad_factory=_sheet_pin_client(_block_with_left_pin_at(17.78), sent),
+    )
+    updated = sch_types.SheetSymbol()
+    sent["update"].items[0].Unpack(updated)
+    offsets = sorted(round((pin.position.y_nm - 50_000_000) / 1e6, 2) for pin in updated.pins)
+    assert offsets == [2.54, 5.08, 7.62, 10.16, 12.7, 15.24, 17.78, 20.32]
+    assert updated.size.y_nm == 22_860_000
+
+
+def test_sheet_pin_named_twice_in_one_call_is_added_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp.ipc import runtime_gate
+
+    monkeypatch.setattr(runtime_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    sent: dict[str, Any] = {}
+    results = runtime_gate.route_schematic_add_sheet_pins(
+        "Controller",
+        [{"name": "B"}, {"name": "B"}],
+        kicad_factory=_sheet_pin_client(_block_with_left_pin_at(5.08), sent),
+    )
+    updated = sch_types.SheetSymbol()
+    sent["update"].items[0].Unpack(updated)
+    assert [pin.text.text for pin in updated.pins] == ["A", "B"]
+    assert [added for _n, _x, _y, added in results] == [True, False]

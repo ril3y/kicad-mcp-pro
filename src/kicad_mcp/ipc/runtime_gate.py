@@ -656,43 +656,28 @@ def route_schematic_add_sheet_pins(
         raise ValueError(f"No sheet block named {sheet!r} on the root sheet.")
 
     existing = {pin.text.text: pin for pin in block.pins}
-    # Make the block tall enough for the fullest side at 2.54 mm spacing. Pins keep
-    # their distance from the top edge, so wires already attached stay attached.
-    per_side = {side: 0 for side in sides}
+    slot_nm = 2 * _SHEET_PIN_GRID_NM
+    # Occupied offsets from the block's top edge, per side, snapped to the pin grid.
+    occupied: dict[str, dict[int, str]] = {side: {} for side in sides}
     for pin in block.pins:
         for side, code in sides.items():
             if pin.side == code:
-                per_side[side] += 1
-    for spec in pins:
-        if str(spec["name"]) not in existing:
-            side_name = str(spec.get("side", "left")).casefold()
-            if side_name in per_side:
-                per_side[side_name] += 1
-    needed_nm = (max(per_side.values()) + 1) * 2 * _SHEET_PIN_GRID_NM
-    # A pin given its own position must also end up inside the block.
-    for spec in pins:
-        if str(spec["name"]) not in existing and "offset_mm" in spec:
-            below = int(round(float(spec["offset_mm"]) * 1e6)) + 2 * _SHEET_PIN_GRID_NM
-            needed_nm = max(needed_nm, below)
-    grew = needed_nm > block.size.y_nm
-    if grew:
-        delta = needed_nm - block.size.y_nm
-        block.size.y_nm = needed_nm
-        # The file-name field sits under the block; keep it there.
-        block.filename_field.text.position.y_nm += delta
+                offset = round((pin.position.y_nm - block.position.y_nm) / _SHEET_PIN_GRID_NM)
+                occupied[side][offset * _SHEET_PIN_GRID_NM] = pin.text.text
 
-    used = {side: 0 for side in sides}
-    for pin in block.pins:
-        for side, code in sides.items():
-            if pin.side == code:
-                used[side] += 1
+    def free_slot(side: str) -> int:
+        """The first 2.54 mm slot with no pin within a slot of it on that side."""
+        slot = 1
+        while any(abs(slot * slot_nm - taken) < slot_nm for taken in occupied[side]):
+            slot += 1
+        return slot * slot_nm
+
+    # Allocate every new pin first, then size the block to hold the lowest one.
+    planned: list[tuple[str, str, str, int]] = []  # (name, side, shape, offset_nm)
     results: list[tuple[str, float, float, bool]] = []
-    changed = False
     for spec in pins:
         name = str(spec["name"])
-        if name in existing:
-            pin = existing[name]
-            results.append((name, pin.position.x_nm / 1e6, pin.position.y_nm / 1e6, False))
+        if name in existing or any(name == planned_name for planned_name, *_ in planned):
             continue
         side = str(spec.get("side", "left")).casefold()
         shape = str(spec.get("shape", "passive")).casefold()
@@ -702,25 +687,48 @@ def route_schematic_add_sheet_pins(
             raise ValueError(f"Pin {name!r}: shape must be one of {', '.join(shapes)}.")
         if "offset_mm" in spec:
             offset_nm = int(round(float(spec["offset_mm"]) * 1e6))
+            offset_nm = round(offset_nm / _SHEET_PIN_GRID_NM) * _SHEET_PIN_GRID_NM
+            if offset_nm in occupied[side]:
+                raise ValueError(
+                    f"Pin {name!r}: the {side} edge already has pin "
+                    f"{occupied[side][offset_nm]!r} at {offset_nm / 1e6:.2f} mm."
+                )
         else:
-            offset_nm = (used[side] + 1) * 2 * _SHEET_PIN_GRID_NM
-        offset_nm = round(offset_nm / _SHEET_PIN_GRID_NM) * _SHEET_PIN_GRID_NM
-        if not 0 < offset_nm < block.size.y_nm:
-            raise ValueError(
-                f"Pin {name!r} does not fit on the {side} edge of the sheet block "
-                f"({block.size.y_nm / 1e6:.2f} mm tall)."
-            )
+            offset_nm = free_slot(side)
+        if offset_nm <= 0:
+            raise ValueError(f"Pin {name!r}: offset_mm must be below the block's top edge.")
+        occupied[side][offset_nm] = name
+        planned.append((name, side, shape, offset_nm))
+
+    lowest = max((offset for _n, _s, _sh, offset in planned), default=0)
+    needed_nm = lowest + slot_nm
+    grew = bool(planned) and needed_nm > block.size.y_nm
+    if grew:
+        delta = needed_nm - block.size.y_nm
+        block.size.y_nm = needed_nm
+        # The file-name field sits under the block; keep it there. Pins keep their
+        # distance from the top edge, so wires already attached stay attached.
+        block.filename_field.text.position.y_nm += delta
+
+    changed = False
+    new_pins: dict[str, Any] = {}
+    for name, side, shape, offset_nm in planned:
         pin = block.pins.add()
         pin.text.text = name
         pin.position.x_nm = block.position.x_nm + (block.size.x_nm if side == "right" else 0)
         pin.position.y_nm = block.position.y_nm + offset_nm
         pin.side = sides[side]
         pin.shape = shapes[shape]
-        used[side] += 1
-        existing[name] = pin
-        results.append((name, pin.position.x_nm / 1e6, pin.position.y_nm / 1e6, True))
+        new_pins[name] = pin
         changed = True
-
+    reported: set[str] = set()
+    for spec in pins:
+        name = str(spec["name"])
+        pin = existing.get(name) or new_pins[name]
+        # Added once; a name repeated in the call reports the pin as already there.
+        added = name in new_pins and name not in reported
+        reported.add(name)
+        results.append((name, pin.position.x_nm / 1e6, pin.position.y_nm / 1e6, added))
     if changed or grew:
         update = UpdateItems()
         update.header.document.CopyFrom(root_doc)
