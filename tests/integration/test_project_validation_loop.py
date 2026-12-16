@@ -68,7 +68,7 @@ async def test_project_full_validation_loop_suggests_without_mutating(
         lambda: [GateOutcome(name="Placement", status="FAIL", summary="caps too far")],
     )
     monkeypatch.setattr(
-        "kicad_mcp.tools.project.fixers_for_gate",
+        "kicad_mcp.tools.project_workflow.fixers_for_gate",
         lambda _name: [
             FixerAction(
                 tool="pcb_place_decoupling_caps",
