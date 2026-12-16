@@ -7,7 +7,9 @@ and listed in the project's ``sym-lib-table`` / ``fp-lib-table`` so that KiCad i
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -23,6 +25,70 @@ _TABLE = {
     "symbol": ("sym-lib-table", "sym_lib_table"),
     "footprint": ("fp-lib-table", "fp_lib_table"),
 }
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so a failure leaves the old file whole.
+
+    The text goes to a temporary file beside ``path`` first and replaces it in one step.
+    """
+    handle, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            os.chmod(temp_name, path.stat().st_mode & 0o777)
+        os.replace(temp_name, path)
+    except BaseException:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+
+
+def _top_level_blocks(text: str, where: str) -> tuple[str, list[tuple[int, int, str, str]]]:
+    """Read ``text`` as one s-expression; return its head and its direct children.
+
+    Each child is ``(start, end, head, first_atom)``. Raises ``ValueError`` naming
+    ``where`` if the text is not exactly one well-formed expression.
+    """
+    start = text.find("(")
+    if start == -1 or text[:start].strip():
+        raise ValueError(f"{where} is not an s-expression.")
+    root, length = _extract_block(text, start)
+    if not root or text[start + length :].strip():
+        raise ValueError(f"{where} is damaged: its brackets do not balance.")
+    head = re.match(r"\(\s*([^\s()\"]+)", root)
+    children: list[tuple[int, int, str, str]] = []
+    depth = 0
+    in_string = escaped = False
+    index = 0
+    while index < len(root):
+        char = root[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "(":
+            depth += 1
+            if depth == 2:
+                block, size = _extract_block(root, index)
+                match = re.match(r'\(\s*([^\s()"]+)\s+(?:"((?:\\.|[^"\\])*)"|([^\s()]+))?', block)
+                child_head = match.group(1) if match else ""
+                atom = (match.group(2) or match.group(3) or "") if match else ""
+                children.append((start + index, start + index + size, child_head, atom))
+                index += size
+                depth -= 1
+                continue
+        elif char == ")":
+            depth -= 1
+        index += 1
+    return (head.group(1) if head else ""), children
 
 
 def check_library_name(name: str) -> str:
@@ -49,7 +115,11 @@ def register_library(project_dir: Path, kind: LibraryKind, name: str, uri: str) 
         ' (options "") (descr "Project library"))\n'
     )
     end = text.rstrip().rfind(")")
-    table.write_text(text[:end].rstrip() + "\n" + entry + ")\n", encoding="utf-8")
+    updated = text[:end].rstrip() + "\n" + entry + ")\n"
+    head, _children = _top_level_blocks(updated, filename)
+    if head != root:
+        raise ValueError(f"{filename} is not a {root}.")
+    _write_atomic(table, updated)
     return True
 
 
@@ -69,8 +139,12 @@ def add_symbol_block(project_dir: Path, library: str, name: str, block: str) -> 
     An older symbol of the same name is replaced. The library is created and listed
     in ``sym-lib-table`` when needed.
     """
-    if not block.lstrip().startswith(f"(symbol {_sexpr_string(name)}"):
-        raise ValueError(f"The symbol block does not define {name!r}.")
+    block = block.strip()
+    _head, parts = _top_level_blocks(f"(wrap {block})", "The symbol block")
+    if len(parts) != 1 or parts[0][2] != "symbol" or parts[0][3] != name:
+        raise ValueError(
+            f"The symbol block must be exactly one (symbol {_sexpr_string(name)} ...)."
+        )
     lib_file = symbol_library_file(project_dir, library)
     lib_file.parent.mkdir(parents=True, exist_ok=True)
     if lib_file.exists():
@@ -78,14 +152,22 @@ def add_symbol_block(project_dir: Path, library: str, name: str, block: str) -> 
     else:
         text = _SYMBOL_LIB_HEADER
 
-    start = text.find(f"(symbol {_sexpr_string(name)}")
-    if start != -1:
-        old_block, _ = _extract_block(text, start)
-        if old_block:
-            text = text[:start].rstrip() + "\n" + text[start + len(old_block) :].lstrip("\n")
+    where = f"{library}.kicad_sym"
+    head, children = _top_level_blocks(text, where)
+    if head != "kicad_symbol_lib":
+        raise ValueError(f"{where} is not a kicad_symbol_lib.")
+    # Only a symbol directly in the library is replaced: a unit sub-symbol of the same
+    # name inside another symbol ("Foo_1_1" in "Foo") is part of that symbol.
+    for start, end, child_head, atom in reversed(children):
+        if child_head == "symbol" and atom == name:
+            text = text[:start].rstrip() + "\n" + text[end:].lstrip("\n")
 
-    end = text.rstrip().rfind(")")
-    lib_file.write_text(text[:end].rstrip() + "\n\t" + block.strip() + "\n)\n", encoding="utf-8")
+    close = text.rstrip().rfind(")")
+    updated = text[:close].rstrip() + "\n\t" + block + "\n)\n"
+    _head, after = _top_level_blocks(updated, where)
+    if sum(1 for _s, _e, h, a in after if h == "symbol" and a == name) != 1:
+        raise ValueError(f"Adding {name!r} to {where} did not give one top-level symbol.")
+    _write_atomic(lib_file, updated)
     register_library(
         project_dir, "symbol", library, f"${{KIPRJMOD}}/{LIBS_DIRNAME}/{library}.kicad_sym"
     )
@@ -165,7 +247,7 @@ def add_footprint(project_dir: Path, library: str, name: str, footprint_text: st
     lib_dir = footprint_library_dir(project_dir, library)
     lib_dir.mkdir(parents=True, exist_ok=True)
     fp_file = lib_dir / f"{name}.kicad_mod"
-    fp_file.write_text(footprint_text.rstrip() + "\n", encoding="utf-8")
+    _write_atomic(fp_file, footprint_text.rstrip() + "\n")
     register_library(
         project_dir, "footprint", library, f"${{KIPRJMOD}}/{LIBS_DIRNAME}/{library}.pretty"
     )

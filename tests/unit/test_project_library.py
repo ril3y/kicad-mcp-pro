@@ -177,3 +177,97 @@ def test_imported_symbol_can_be_renamed_whatever_its_header_spacing() -> None:
     assert renamed.startswith('(symbol "AB_1"')
     assert '(symbol "AB_1_0_1"' in renamed
     assert renamed.count("(") == renamed.count(")")
+
+
+_TWO_UNIT_LIB = """(kicad_symbol_lib
+\t(version 20250316)
+\t(generator "test")
+\t(symbol "Foo"
+\t\t(property "Reference" "U" (at 0 0 0))
+\t\t(symbol "Foo_1_1"
+\t\t\t(pin passive line (at 0 0 0) (length 2.54) (name "A") (number "1"))
+\t\t)
+\t)
+)
+"""
+
+
+def test_adding_a_symbol_named_like_a_unit_leaves_the_unit_alone(tmp_path: Path) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+
+    block = '(symbol "Foo_1_1" (property "Reference" "R" (at 0 0 0)))'
+    project_library.add_symbol_block(tmp_path, "Parts", "Foo_1_1", block)
+
+    text = lib_file.read_text(encoding="utf-8")
+    foo = project_library.first_symbol(text)[1]
+    assert '(symbol "Foo_1_1"' in foo  # Foo's own unit is still inside Foo
+    assert '(name "A")' in foo
+    assert text.count('(symbol "Foo_1_1"') == 2  # and the new symbol sits beside it
+
+
+def test_replacing_a_symbol_touches_only_the_top_level_one(tmp_path: Path) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+
+    block = '(symbol "Foo" (property "Reference" "Q" (at 0 0 0)))'
+    project_library.add_symbol_block(tmp_path, "Parts", "Foo", block)
+
+    text = lib_file.read_text(encoding="utf-8")
+    assert text.count('(symbol "Foo"') == 1
+    assert '"Q"' in text
+    assert '(name "A")' not in text
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        '(symbol "Bar" (property "Reference" "R" (at 0 0 0))',  # unclosed
+        '(symbol "Bar" (property "Reference" "R")) (symbol "Extra")',  # trailing extra
+    ],
+)
+def test_a_malformed_symbol_block_is_refused_and_the_library_kept(
+    tmp_path: Path, block: str
+) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", block)
+    assert lib_file.read_text(encoding="utf-8") == _TWO_UNIT_LIB
+
+
+def test_a_damaged_library_is_not_written_into(tmp_path: Path) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    damaged = _TWO_UNIT_LIB.rstrip()[:-1]  # drop the closing bracket
+    lib_file.write_text(damaged, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Parts.kicad_sym"):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert lib_file.read_text(encoding="utf-8") == damaged
+
+
+def test_a_failed_write_leaves_the_old_files_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib_file = project_library.symbol_library_file(tmp_path, "Parts")
+    lib_file.parent.mkdir(parents=True)
+    lib_file.write_text(_TWO_UNIT_LIB, encoding="utf-8")
+    table = tmp_path / "sym-lib-table"
+    table_text = "(sym_lib_table\n\t(version 7)\n)\n"
+    table.write_text(table_text, encoding="utf-8")
+
+    def full_disk(src: object, dst: object) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(project_library.os, "replace", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        project_library.add_symbol_block(tmp_path, "Parts", "Bar", '(symbol "Bar")')
+    assert lib_file.read_text(encoding="utf-8") == _TWO_UNIT_LIB
+    assert table.read_text(encoding="utf-8") == table_text
+    leftovers = [p.name for p in lib_file.parent.iterdir()] + [p.name for p in tmp_path.iterdir()]
+    assert not [name for name in leftovers if name.endswith(".tmp")]
