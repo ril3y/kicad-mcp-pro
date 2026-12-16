@@ -74,7 +74,7 @@ from ..utils.ampacity import (
     ipc2221_current_capacity_a,
     recommended_fuse_rating_a,
 )
-from ..utils.arc_geometry import arc_bounds, arc_points, distance_to_arc
+from ..utils.arc_geometry import TOLERANCE_MM, arc_bounds, arc_points, distance_to_arc
 from ..utils.board_tracks import TrackSegment, segments_for_net
 from ..utils.cache import clear_ttl_cache, ttl_cache
 from ..utils.impedance import TraceType, copper_thickness_mm, trace_impedance
@@ -2347,6 +2347,24 @@ def _track_bounds_mm(track: Any) -> tuple[float, float, float, float]:  # noqa: 
     xs = (nm_to_mm(track.start.x), nm_to_mm(track.end.x))
     ys = (nm_to_mm(track.start.y), nm_to_mm(track.end.y))
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def _track_within_mm(
+    track: Any,  # noqa: ANN401
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
+) -> bool:
+    """Whether the whole track, an arc's bulge included, lies in the box (edges count)."""
+    min_x, min_y, max_x, max_y = _track_bounds_mm(track)
+    tol = TOLERANCE_MM
+    return (
+        left - tol <= min_x
+        and max_x <= right + tol
+        and top - tol <= min_y
+        and max_y <= bottom + tol
+    )
 
 
 def _track_distance_mm(track: Any, x: float, y: float) -> float:  # noqa: ANN401
@@ -5030,8 +5048,7 @@ def register(mcp: FastMCP) -> None:
 
         def track_inside(track: Any) -> bool:  # noqa: ANN401
             # An arc counts only if its bulge is inside, not just its ends.
-            min_x, min_y, max_x, max_y = _track_bounds_mm(track)
-            return left <= min_x and max_x <= right and top <= min_y and max_y <= bottom
+            return _track_within_mm(track, left, top, right, bottom)
 
         board = get_board()
         moved: list[Any] = []
@@ -5088,8 +5105,7 @@ def register(mcp: FastMCP) -> None:
 
         def track_inside(track: Any) -> bool:  # noqa: ANN401
             # An arc counts only if its bulge is inside, not just its ends.
-            min_x, min_y, max_x, max_y = _track_bounds_mm(track)
-            return left <= min_x and max_x <= right and top <= min_y and max_y <= bottom
+            return _track_within_mm(track, left, top, right, bottom)
 
         board = get_board()
         doomed: list[Any] = []

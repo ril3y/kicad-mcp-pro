@@ -489,3 +489,26 @@ def test_route_track_request_carries_points_layers_and_mode() -> None:
     assert not request.waypoints[0].HasField("layer")  # type: ignore[attr-defined]
     assert request.waypoints[1].layer == board_types.BoardLayer.Value("BL_B_Cu")  # type: ignore[attr-defined]
     assert done["reached_end"] and done["tracks"][0]["x2"] == 3.0 and done["vias"] == []
+
+
+def test_arc_exactly_on_the_box_edge_counts_as_inside() -> None:
+    from types import SimpleNamespace
+
+    from kicad_mcp.tools import pcb
+
+    def nm(x: int, y: int) -> SimpleNamespace:
+        return SimpleNamespace(x=x, y=y)
+
+    # Real board coordinates: float error put max x at 50.20000000000337 mm.
+    arc = SimpleNamespace(
+        start=nm(49_800_000, 60_000_000),
+        mid=nm(50_000_000, 60_200_000),
+        end=nm(50_200_000, 60_000_000),
+    )
+    assert pcb._track_within_mm(arc, 49.8, 60.0, 50.2, 60.2)
+    # One nanometre short on any side and it is outside.
+    assert not pcb._track_within_mm(arc, 49.8, 60.0, 50.199999, 60.2)
+    assert not pcb._track_within_mm(arc, 49.8, 60.0, 50.2, 60.199999)
+    assert not pcb._track_within_mm(arc, 49.800001, 60.0, 50.2, 60.2)
+    straight = SimpleNamespace(start=nm(49_800_000, 60_000_000), end=nm(50_200_000, 60_000_000))
+    assert pcb._track_within_mm(straight, 49.8, 60.0, 50.2, 60.0)

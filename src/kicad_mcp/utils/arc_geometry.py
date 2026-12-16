@@ -15,18 +15,28 @@ Point = tuple[float, float]
 
 _TAU = 2.0 * math.pi
 
+# Board coordinates are whole nanometres; float error in arc math is far below this.
+# Comparisons against a box allow this much so an arc touching the edge still counts.
+TOLERANCE_MM = 1e-7
+
 
 def _circle(start: Point, mid: Point, end: Point) -> tuple[float, float, float] | None:
-    """Centre and radius of the circle through the three points, or None if collinear."""
-    (ax, ay), (bx, by), (cx, cy) = start, mid, end
-    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    scale = max(abs(ax), abs(ay), abs(bx), abs(by), abs(cx), abs(cy), 1.0)
+    """Centre and radius of the circle through the three points, or None if collinear.
+
+    Worked relative to ``start`` so that board coordinates tens of millimetres from the
+    origin do not cost precision in the squared terms.
+    """
+    ox, oy = start
+    bx, by = mid[0] - ox, mid[1] - oy
+    cx, cy = end[0] - ox, end[1] - oy
+    d = 2.0 * (bx * cy - by * cx)
+    scale = max(abs(bx), abs(by), abs(cx), abs(cy), 1e-12)
     if abs(d) <= 1e-12 * scale * scale:
         return None
-    a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
-    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    return ux, uy, math.hypot(ax - ux, ay - uy)
+    b2, c2 = bx * bx + by * by, cx * cx + cy * cy
+    ux = (cy * b2 - by * c2) / d
+    uy = (bx * c2 - cx * b2) / d
+    return ox + ux, oy + uy, math.hypot(ux, uy)
 
 
 def _sweep(start: Point, mid: Point, end: Point, centre: Point) -> tuple[float, float]:
