@@ -5079,6 +5079,14 @@ def register(mcp: FastMCP) -> None:
         previous = get_active_sheet()
         set_active_sheet(sheet)
         if not get_active_sheet():
+            # Root is the default, so it is always selected; say whether KiCad confirmed it.
+            try:
+                _open_schematic_for_ipc()
+            except Exception as exc:
+                return (
+                    "Active sheet: / (root), not confirmed in KiCad, so schematic edits "
+                    f"will be refused until it is: {exc}"
+                )
             return "Active sheet: / (root). Schematic edits go to the root sheet."
         try:
             _open_schematic_for_ipc()

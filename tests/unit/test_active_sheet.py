@@ -68,13 +68,20 @@ def test_unknown_sheet_is_an_error() -> None:
 
 
 @pytest.mark.anyio
-async def test_tool_sets_root_without_kicad_and_rejects_unreachable_sheet() -> None:
+async def test_tool_sets_root_without_kicad_and_rejects_unreachable_sheet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from kicad_mcp.server import build_server
     from tests.conftest import call_tool_text
 
+    def no_kicad(*_args: object, **_kwargs: object) -> object:
+        raise SchematicIPCRequiredError("eeschema is not running")
+
+    monkeypatch.setattr(runtime_gate, "_open_schematic_for_ipc", no_kicad)
     server = build_server("full")
     root = await call_tool_text(server, "sch_set_active_sheet", {"sheet": "/"})
-    assert "Active sheet: / (root)" in root
+    assert "Active sheet: / (root), not confirmed in KiCad" in root
+    assert runtime_gate.get_active_sheet() == ""
     refused = await call_tool_text(server, "sch_set_active_sheet", {"sheet": "RS-485"})
     assert "Active sheet not changed" in refused
     assert runtime_gate.get_active_sheet() == ""
@@ -439,3 +446,16 @@ def test_sheet_pins_refuse_before_reading_when_no_root_is_reported(
         )
     assert "GetItems" not in sent
     assert "UpdateItems" not in sent
+
+
+@pytest.mark.anyio
+async def test_tool_confirms_root_only_when_kicad_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    monkeypatch.setattr(runtime_gate, "_open_schematic_for_ipc", lambda *a, **k: object())
+    server = build_server("full")
+    root = await call_tool_text(server, "sch_set_active_sheet", {"sheet": "/"})
+    assert root == "Active sheet: / (root). Schematic edits go to the root sheet."
