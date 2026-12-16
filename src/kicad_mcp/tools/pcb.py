@@ -4644,30 +4644,43 @@ def register(mcp: FastMCP) -> None:
                     unknown.add(name)
             return nets.get(name)
 
+        # Build everything first: a layer or via that cannot be made exactly stops the
+        # import before anything reaches the board.
         created: list[Any] = []
-        for entry in tracks:
-            net = net_of(entry["net"])
-            if net is None:
-                continue
-            track = Track()
-            track.start = Vector2.from_xy_mm(entry["x1"], entry["y1"])
-            track.end = Vector2.from_xy_mm(entry["x2"], entry["y2"])
-            track.layer = resolve_layer(str(entry["layer"]).replace(".", "_"))
-            track.width = mm_to_nm(entry["width"])
-            track.net = net
-            created.append(track)
-        track_count = len(created)
-        for entry in vias:
-            net = net_of(entry["net"])
-            if net is None:
-                continue
-            via = Via()
-            via.position = Vector2.from_xy_mm(entry["x"], entry["y"])
-            via.diameter = mm_to_nm(entry["diameter"])
-            via.drill_diameter = mm_to_nm(entry["drill"])
-            via.type = ViaType.VT_THROUGH
-            via.net = net
-            created.append(via)
+        try:
+            for entry in tracks:
+                net = net_of(entry["net"])
+                if net is None:
+                    continue
+                track = Track()
+                track.start = Vector2.from_xy_mm(entry["x1"], entry["y1"])
+                track.end = Vector2.from_xy_mm(entry["x2"], entry["y2"])
+                track.layer = resolve_layer(str(entry["layer"]).replace(".", "_"))
+                track.width = mm_to_nm(entry["width"])
+                track.net = net
+                created.append(track)
+            track_count = len(created)
+            for entry in vias:
+                net = net_of(entry["net"])
+                if net is None:
+                    continue
+                layers = [str(layer) for layer in entry["layers"]]
+                # One shape means the same pad on every layer; otherwise the shapes
+                # must reach both outer layers. Blind and buried spans are refused.
+                if len(layers) > 1 and not {"F.Cu", "B.Cu"} <= set(layers):
+                    raise ValueError(
+                        f"the via at ({entry['x']}, {entry['y']}) mm on net {entry['net']} "
+                        f"spans only {', '.join(layers)}; only through vias can be imported"
+                    )
+                via = Via()
+                via.position = Vector2.from_xy_mm(entry["x"], entry["y"])
+                via.diameter = mm_to_nm(entry["diameter"])
+                via.drill_diameter = mm_to_nm(entry["drill"])
+                via.type = ViaType.VT_THROUGH
+                via.net = net
+                created.append(via)
+        except ValueError as exc:
+            return f"Routes not imported, nothing was added: {exc}"
         if created:
             with board_transaction() as board:
                 board.create_items(created)

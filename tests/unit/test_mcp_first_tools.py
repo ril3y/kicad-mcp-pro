@@ -429,7 +429,9 @@ def test_parse_ses_gives_tracks_and_vias_in_board_millimetres() -> None:
 
     ses = """(session board.ses (base_design board.dsn)
       (routes (resolution um 10)
-        (library_out (padstack "Via[0-3]_600:300_um"))
+        (library_out
+          (padstack "Via[0-3]_600:300_um"
+            (shape (circle F.Cu 6000 0 0)) (shape (circle B.Cu 6000 0 0)) (attach off)))
         (network_out
           (net "/LED_EN"
             (wire (path F.Cu 2000 1040000 -850000 1060000 -850000 1060000 -870000))
@@ -443,7 +445,67 @@ def test_parse_ses_gives_tracks_and_vias_in_board_millimetres() -> None:
     }  # fmt: skip
     assert (tracks[1]["x2"], tracks[1]["y2"]) == (106.0, 87.0)
     assert tracks[2]["net"] == "GND" and tracks[2]["width"] == 0.5
-    assert vias == [{"net": "/LED_EN", "x": 106.0, "y": 87.0, "diameter": 0.6, "drill": 0.3}]
+    assert vias == [
+        {
+            "net": "/LED_EN", "x": 106.0, "y": 87.0, "diameter": 0.6, "drill": 0.3,
+            "layers": ["F.Cu", "B.Cu"],
+        }
+    ]  # fmt: skip
+
+
+_SES = """(session board.ses
+  (routes (resolution um 10)
+    (library_out {library})
+    (network_out (net GND {body}))))"""
+_VIA_STACK = '(padstack "V1" (shape (circle F.Cu 4000 0 0)) (shape (circle B.Cu 4000 0 0)))'
+
+
+def test_parse_ses_takes_via_size_from_its_padstack_not_its_name() -> None:
+    from kicad_mcp.utils.freerouting import parse_ses
+
+    # The name says 600/300 um; the padstack's circles say 400 um. The padstack wins.
+    library = (
+        '(padstack "Via[0-1]_600:200_um" (shape (circle F.Cu 4000 0 0))'
+        " (shape (circle B.Cu 4000 0 0)))"
+    )
+    _tracks, vias = parse_ses(_SES.format(library=library, body='(via "Via[0-1]_600:200_um" 0 0)'))
+    assert (vias[0]["diameter"], vias[0]["drill"]) == (0.4, 0.2)
+
+
+@pytest.mark.parametrize(
+    ("library", "body", "complaint"),
+    [
+        # A via whose padstack the session does not define.
+        ("", '(via "Via[0-1]_600:300_um" 0 0)', "padstack"),
+        # A padstack name with no drill in it: the drill cannot be known.
+        (_VIA_STACK, '(via "V1" 0 0)', "drill"),
+        # A square via.
+        ('(padstack "Via[0-1]_600:300_um" (shape (rect F.Cu 0 0 10 10)))',
+         '(via "Via[0-1]_600:300_um" 0 0)', "circle"),
+        # A path with a dangling coordinate.
+        ("", "(wire (path F.Cu 2000 0 0 10000))", "coordinate"),
+        # An unclosed session.
+        (_VIA_STACK, '(via "V1" 0 0', "unbalanced"),
+    ],
+)  # fmt: skip
+def test_parse_ses_refuses_what_it_cannot_read_exactly(
+    library: str, body: str, complaint: str
+) -> None:
+    from kicad_mcp.utils.freerouting import parse_ses
+
+    text = _SES.format(library=library, body=body)
+    if complaint == "unbalanced":
+        text = text[:-1]
+    with pytest.raises(ValueError, match=complaint):
+        parse_ses(text)
+
+
+def test_parse_ses_refuses_unknown_units() -> None:
+    from kicad_mcp.utils.freerouting import parse_ses
+
+    text = _SES.format(library="", body="").replace("resolution um 10", "resolution furlong 1")
+    with pytest.raises(ValueError, match="furlong"):
+        parse_ses(text)
 
 
 def test_route_track_request_carries_points_layers_and_mode() -> None:
@@ -512,3 +574,64 @@ def test_arc_exactly_on_the_box_edge_counts_as_inside() -> None:
     assert not pcb._track_within_mm(arc, 49.800001, 60.0, 50.2, 60.2)
     straight = SimpleNamespace(start=nm(49_800_000, 60_000_000), end=nm(50_200_000, 60_000_000))
     assert pcb._track_within_mm(straight, 49.8, 60.0, 50.2, 60.0)
+
+
+@pytest.mark.anyio
+async def test_import_routes_builds_through_vias_and_refuses_partial_spans(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from kipy.board_types import Net
+
+    from kicad_mcp.tools import pcb
+
+    created: list[object] = []
+
+    class Board:
+        def create_items(self, items: list[object]) -> None:
+            created.extend(items)
+
+    @contextmanager
+    def transaction():  # noqa: ANN202
+        yield Board()
+
+    monkeypatch.setattr(pcb, "board_transaction", transaction)
+    monkeypatch.setattr(pcb, "_find_net", lambda name: Net())
+    server = build_server("full")
+    routing = sample_project / "output" / "routing"
+    routing.mkdir(parents=True, exist_ok=True)
+
+    def session(shapes: str, wire_layer: str = "F.Cu") -> str:
+        return (
+            "(session b (routes (resolution um 10)"
+            f' (library_out (padstack "Via[0-1]_600:200_um" {shapes}))'
+            f" (network_out (net GND (wire (path {wire_layer} 2000 0 0 10000 0))"
+            ' (via "Via[0-1]_600:200_um" 10000 0)))))'
+        )
+
+    through = "(shape (circle F.Cu 4000 0 0)) (shape (circle B.Cu 4000 0 0))"
+    (routing / "ok.ses").write_text(session(through), encoding="utf-8")
+    result = await call_tool_text(
+        server, "pcb_import_routes", {"ses_path": "output/routing/ok.ses"}
+    )
+    assert "Imported 1 track piece(s) and 1 via(s)" in result
+    via = created[-1]
+    assert (via.diameter, via.drill_diameter) == (400_000, 200_000)  # type: ignore[attr-defined]
+
+    created.clear()
+    partial = "(shape (circle F.Cu 4000 0 0)) (shape (circle In1.Cu 4000 0 0))"
+    (routing / "blind.ses").write_text(session(partial), encoding="utf-8")
+    result = await call_tool_text(
+        server, "pcb_import_routes", {"ses_path": "output/routing/blind.ses"}
+    )
+    assert result.startswith("Routes not imported")
+    assert "In1.Cu" in result
+    assert created == []
+
+    (routing / "badlayer.ses").write_text(session(through, "Nowhere.Cu"), encoding="utf-8")
+    result = await call_tool_text(
+        server, "pcb_import_routes", {"ses_path": "output/routing/badlayer.ses"}
+    )
+    assert result.startswith("Routes not imported")
+    assert created == []

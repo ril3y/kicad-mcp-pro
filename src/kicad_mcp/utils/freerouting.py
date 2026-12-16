@@ -394,7 +394,7 @@ class FreeRoutingRunner:
 
 
 def _ses_tokens(text: str) -> list[Any]:
-    """Parse Specctra text into nested lists of atoms."""
+    """Parse Specctra text into nested lists of atoms; refuse unbalanced brackets."""
     atoms = re.findall(r'\(|\)|"(?:[^"\\]|\\.)*"|[^\s()]+', text)
     root: list[Any] = []
     stack = [root]
@@ -404,10 +404,15 @@ def _ses_tokens(text: str) -> list[Any]:
             stack[-1].append(fresh)
             stack.append(fresh)
         elif atom == ")":
-            if len(stack) > 1:
-                stack.pop()
+            if len(stack) == 1:
+                raise ValueError("the session file is damaged: unbalanced ')'")
+            stack.pop()
         else:
             stack[-1].append(atom[1:-1] if atom.startswith('"') else atom)
+    if len(stack) != 1:
+        raise ValueError(
+            f"the session file is damaged: unbalanced, {len(stack) - 1} '(' never closed"
+        )
     return root
 
 
@@ -415,20 +420,74 @@ def _ses_find(node: list[Any], name: str) -> list[list[Any]]:
     return [child for child in node if isinstance(child, list) and child and child[0] == name]
 
 
+_SES_UNITS_PER_MM = {"um": 1000.0, "mm": 1.0, "mil": 1000 / 25.4, "inch": 1 / 25.4}
+
+
+def _ses_via_drill_mm(padstack_id: str) -> float:
+    """Drill from a KiCad-made padstack name such as ``Via[0-1]_600:300_um``.
+
+    KiCad's DSN export writes the drill into the name and nowhere else; KiCad's own
+    session import reads it back the same way (between the ':' and the last '_').
+    """
+    match = re.fullmatch(r".*:(\d+(?:\.\d+)?)_um", padstack_id)
+    if not match:
+        raise ValueError(
+            f"via padstack {padstack_id!r} does not say its drill (KiCad names via "
+            "padstacks like 'Via[0-1]_600:300_um'); export the DSN with KiCad"
+        )
+    return float(match.group(1)) / 1000
+
+
 def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read the routed wires and vias out of a Specctra session (.ses) file.
 
     Returns ``(tracks, vias)`` in board millimetres. Tracks are one entry per
     straight piece: ``net, layer, width, x1, y1, x2, y2``. Vias: ``net, x, y,
-    diameter, drill``. Specctra's Y axis points up, KiCad's down, so Y is negated.
+    diameter, drill, layers``; the diameter comes from the via's padstack in the
+    session's library, the drill from the padstack name, and ``layers`` lists the
+    copper layers the padstack has shapes on. Specctra's Y axis points up, KiCad's
+    down, so Y is negated.
+
+    Anything that cannot be read exactly (damaged brackets, unknown units, a path
+    with a dangling coordinate, a via whose padstack is missing, not round, or does
+    not give its drill) raises ``ValueError``, so nothing is built from a guess.
     """
     tree = _ses_tokens(text)
-    session = (_ses_find(tree, "session") or [[]])[0]
-    routes = (_ses_find(session, "routes") or [[]])[0]
+    sessions = _ses_find(tree, "session")
+    if not sessions:
+        raise ValueError("not a Specctra session file: no (session ...)")
+    routes = (_ses_find(sessions[0], "routes") or [[]])[0]
     resolution = (_ses_find(routes, "resolution") or [["resolution", "um", "10"]])[0]
-    per_mm = {"um": 1000.0, "mm": 1.0, "mil": 39.37007874, "inch": 0.03937007874}.get(
-        str(resolution[1]), 1000.0
-    ) * float(resolution[2])
+    if len(resolution) < 3 or str(resolution[1]) not in _SES_UNITS_PER_MM:
+        raise ValueError(f"unknown session resolution {' '.join(map(str, resolution[1:]))!r}")
+    per_mm = _SES_UNITS_PER_MM[str(resolution[1])] * float(resolution[2])
+    if per_mm <= 0:
+        raise ValueError(f"session resolution must be positive, got {resolution[2]!r}")
+
+    padstacks: dict[str, list[list[Any]]] = {}
+    for library in _ses_find(routes, "library_out"):
+        for padstack in _ses_find(library, "padstack"):
+            if len(padstack) > 1:
+                padstacks[str(padstack[1])] = _ses_find(padstack, "shape")
+
+    def via_geometry(padstack_id: str) -> tuple[float, float, list[str]]:
+        shapes = padstacks.get(padstack_id)
+        if shapes is None:
+            raise ValueError(f"via padstack {padstack_id!r} is not defined in the session")
+        if not shapes:
+            raise ValueError(f"via padstack {padstack_id!r} has no shapes")
+        layers: list[str] = []
+        diameter = 0.0
+        for shape in shapes:
+            circle = _ses_find(shape, "circle")
+            if not circle or len(circle[0]) < 3:
+                raise ValueError(
+                    f"via padstack {padstack_id!r} is not a circle; only round vias can be imported"
+                )
+            layers.append(str(circle[0][1]))
+            diameter = diameter or float(circle[0][2]) / per_mm
+        return round(diameter, 4), round(_ses_via_drill_mm(padstack_id), 4), layers
+
     tracks: list[dict[str, Any]] = []
     vias: list[dict[str, Any]] = []
     for network in _ses_find(routes, "network_out"):
@@ -436,9 +495,16 @@ def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             name = str(net[1])
             for wire in _ses_find(net, "wire"):
                 for path in _ses_find(wire, "path"):
+                    if len(path) < 3:
+                        raise ValueError(f"net {name}: a wire path has no layer or width")
                     layer, width = str(path[1]), float(path[2]) / per_mm
                     numbers = [float(value) for value in path[3:]]
-                    points = list(zip(numbers[0::2], numbers[1::2], strict=False))
+                    if len(numbers) % 2 or len(numbers) < 4:
+                        raise ValueError(
+                            f"net {name}: a wire path on {layer} has {len(numbers)} "
+                            "coordinate value(s); it needs x y pairs, at least two"
+                        )
+                    points = list(zip(numbers[0::2], numbers[1::2], strict=True))
                     for (x1, y1), (x2, y2) in zip(points, points[1:], strict=False):
                         tracks.append(
                             {
@@ -452,14 +518,17 @@ def parse_ses(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                             }
                         )
             for via in _ses_find(net, "via"):
-                size = re.search(r"_(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)_um", str(via[1]))
+                if len(via) < 4:
+                    raise ValueError(f"net {name}: a via has no position")
+                diameter, drill, layers = via_geometry(str(via[1]))
                 vias.append(
                     {
                         "net": name,
                         "x": round(float(via[2]) / per_mm, 4),
                         "y": round(-float(via[3]) / per_mm, 4),
-                        "diameter": float(size.group(1)) / 1000 if size else 0.6,
-                        "drill": float(size.group(2)) / 1000 if size else 0.3,
+                        "diameter": diameter,
+                        "drill": drill,
+                        "layers": layers,
                     }
                 )
     return tracks, vias
