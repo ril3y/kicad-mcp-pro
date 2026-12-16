@@ -161,7 +161,6 @@ def test_route_connection_applies_width_layers_and_no_vias(monkeypatch) -> None:
 
     from kicad_mcp.ipc import route
     from kicad_mcp.server import build_server
-    from kicad_mcp.tools import pcb
 
     calls: list[dict] = []
 
@@ -174,7 +173,8 @@ def test_route_connection_applies_width_layers_and_no_vias(monkeypatch) -> None:
             return []
 
     monkeypatch.setattr(route, "plan_connection", fake_plan)
-    monkeypatch.setattr(pcb, "get_board", lambda: Board())
+    for _module in ("pcb", "pcb_route_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.get_board", lambda: Board())
     server = build_server("full")
     rules = {"/SW": {"min_width_mm": 0.8, "no_vias": True}}
 

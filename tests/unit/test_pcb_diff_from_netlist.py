@@ -294,10 +294,12 @@ def test_apply_mode_writes_pad_net_rewrites_to_existing_footprints(
         out.write_text(synthetic_netlist, encoding="utf-8")
         return 0, ""
 
-    monkeypatch.setattr("kicad_mcp.tools.pcb.get_config", lambda: fake_cfg)
-    monkeypatch.setattr("kicad_mcp.tools.pcb._run_kicad_cli_netlist_export", fake_run)
+    for _module in ("pcb", "pcb_sync_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.get_config", lambda: fake_cfg)
+    monkeypatch.setattr("kicad_mcp.tools.pcb_sync_tools._run_kicad_cli_netlist_export", fake_run)
     # Make pcb path resolution use our fake cfg
-    monkeypatch.setattr("kicad_mcp.tools.pcb._get_pcb_file_for_sync", lambda: pcb_file)
+    for _module in ("pcb", "pcb_sync_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}._get_pcb_file_for_sync", lambda: pcb_file)
 
     # Apply mode
     import asyncio

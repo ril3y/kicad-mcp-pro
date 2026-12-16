@@ -1,9 +1,10 @@
 """Static coverage check for the PR #11 persistence-hint sweep.
 
-Every IPC-mutating tool in ``src/kicad_mcp/tools/pcb.py`` must reference
+Every IPC-mutating tool in ``src/kicad_mcp/tools/pcb.py`` and its tool modules
+(``pcb_*_tools.py``) must reference
 ``_PERSISTENCE_HINT`` in its body so its success response tells the
-caller to follow up with ``pcb_save()``. This test scans the production
-file's text to confirm each named tool's def block contains the
+caller to follow up with ``pcb_save()``. This test parses the production
+files to confirm each named tool's definition contains the
 constant — catches regressions where a refactor accidentally drops the
 hint from one tool while leaving the others intact.
 
@@ -16,6 +17,7 @@ hoisted the constant to ``connection.py`` so sibling modules
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -71,11 +73,58 @@ _IPC_MUTATING_TOOLS = [
 ]
 
 
-def _pcb_module_text() -> str:
-    src_path = (
-        Path(__file__).resolve().parent.parent.parent / "src" / "kicad_mcp" / "tools" / "pcb.py"
+_TOOLS_DIR = Path(__file__).resolve().parent.parent.parent / "src" / "kicad_mcp" / "tools"
+
+
+def _pcb_sources() -> dict[str, str]:
+    """pcb.py and the pcb tool modules split out of it, each parsed on its own."""
+    paths = [_TOOLS_DIR / "pcb.py", *sorted(_TOOLS_DIR.glob("pcb_*_tools.py"))]
+    return {path.name: path.read_text(encoding="utf-8") for path in paths}
+
+
+def _is_tool(node: ast.AST) -> bool:
+    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+        "tool" in ast.unparse(decorator) for decorator in node.decorator_list
     )
-    return src_path.read_text(encoding="utf-8")
+
+
+def _pcb_tool_definitions(name: str) -> list[tuple[str, str]]:
+    """(file, source) of every decorated tool definition called ``name``."""
+    found = []
+    for file_name, source in _pcb_sources().items():
+        for node in ast.walk(ast.parse(source)):
+            if _is_tool(node) and node.name == name:  # type: ignore[attr-defined]
+                found.append((file_name, ast.get_source_segment(source, node) or ""))
+    return found
+
+
+def _hint_users() -> list[str]:
+    """Name of the tool (or module-level function) around each _PERSISTENCE_HINT use."""
+    users: list[str] = []
+
+    def visit(node: ast.AST, owner: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            child_owner = owner
+            if _is_tool(child) or (
+                isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and owner is None
+            ):
+                child_owner = child.name  # type: ignore[attr-defined]
+            if (
+                isinstance(child, ast.Name)
+                and child.id == "_PERSISTENCE_HINT"
+                and isinstance(child.ctx, ast.Load)
+            ):
+                users.append(owner or "<module>")
+            visit(child, child_owner)
+
+    for source in _pcb_sources().values():
+        tree = ast.parse(source)
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name != "register":
+                visit(top, top.name)
+            else:
+                visit(top, None)
+    return users
 
 
 def _function_body(source: str, name: str) -> str:
@@ -143,8 +192,12 @@ def test_ipc_mutator_references_persistence_hint(tool_name: str) -> None:
     """Every IPC mutator's body must reference ``_PERSISTENCE_HINT`` so its
     success response carries the persistence reminder. A regression that
     drops the suffix from any one tool fails this test for that tool."""
-    src = _pcb_module_text()
-    body = _function_body(src, tool_name)
+    definitions = _pcb_tool_definitions(tool_name)
+    assert len(definitions) == 1, (
+        f"expected exactly one @mcp.tool definition of {tool_name} in pcb.py and "
+        f"pcb_*_tools.py, found {[file for file, _ in definitions]}"
+    )
+    body = definitions[0][1]
     assert "_PERSISTENCE_HINT" in body, (
         f"{tool_name} success path must reference _PERSISTENCE_HINT — "
         f"if this tool no longer mutates the IPC board, remove it from "
@@ -198,28 +251,15 @@ def test_sibling_module_ipc_mutator_uses_persistence_hint(rel_path: str, tool_na
 
 def test_no_unexpected_orphaned_persistence_hint_uses() -> None:
     """If someone adds a new IPC-mutating MCP tool, they must update
-    _IPC_MUTATING_TOOLS. This guard counts the use sites in ``pcb.py`` and
-    fails if a use appears that neither the tool list NOR the explicit
-    non-tool allow-list claims, so the test list stays in sync with the
-    source."""
-    src = _pcb_module_text()
-    references = [
-        line
-        for line in src.splitlines()
-        if "_PERSISTENCE_HINT" in line
-        and not re.match(r"^_PERSISTENCE_HINT\s*=", line)
-        and not line.strip().startswith("#")
-        # Skip the import line + its multi-line continuation. PR #11
-        # imports the constant from connection.py rather than declaring
-        # it locally, so the import shouldn't count as a use.
-        and not line.strip().startswith("from")
-        and "PERSISTENCE_HINT as _PERSISTENCE_HINT" not in line
-    ]
-    expected = len(_IPC_MUTATING_TOOLS) + len(_NON_TOOL_HINT_USERS)
-    assert len(references) == expected, (
-        f"expected exactly {expected} references to _PERSISTENCE_HINT "
-        f"({len(_IPC_MUTATING_TOOLS)} MCP tools + "
-        f"{len(_NON_TOOL_HINT_USERS)} module helpers), found "
-        f"{len(references)}. If a new tool was added, update "
-        "_IPC_MUTATING_TOOLS or _NON_TOOL_HINT_USERS. Lines:\n" + "\n".join(references)
+    _IPC_MUTATING_TOOLS. Every use of ``_PERSISTENCE_HINT`` in pcb.py and the
+    pcb tool modules must sit in a listed tool or an allowed module helper,
+    and every listed one must use it, so the test list stays in sync."""
+    users = _hint_users()
+    expected = set(_IPC_MUTATING_TOOLS) | set(_NON_TOOL_HINT_USERS)
+    unexpected = sorted(set(users) - expected)
+    missing = sorted(expected - set(users))
+    assert not unexpected and not missing, (
+        f"_PERSISTENCE_HINT used outside the lists: {unexpected}; listed but not "
+        f"using it: {missing}. If a new tool was added, update "
+        "_IPC_MUTATING_TOOLS or _NON_TOOL_HINT_USERS."
     )

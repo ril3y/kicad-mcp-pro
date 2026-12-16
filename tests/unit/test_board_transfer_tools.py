@@ -150,7 +150,8 @@ async def test_pcb_tidy_text_hides_values_and_sizes_references(
             self.updated = items
 
     board = Board()
-    monkeypatch.setattr("kicad_mcp.tools.pcb.get_board", lambda: board)
+    for _module in ("pcb", "pcb_board_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.get_board", lambda: board)
     monkeypatch.setattr("kicad_mcp.connection.get_board", lambda: board)
     server = build_server("full")
 

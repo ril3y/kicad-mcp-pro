@@ -353,12 +353,11 @@ async def test_drc_apply_failure_returns_error_string(
     """When `_apply_board_design_rules` raises, the tool returns the documented
     failure message instead of crashing, and does NOT proceed to write net
     classes (those would land partial state)."""
-    from kicad_mcp.tools import pcb as pcb_tools
 
     def _boom(_payload: object) -> Path:  # pyright: ignore[reportUnusedFunction]
         raise OSError("disk full while writing rules")
 
-    monkeypatch.setattr(pcb_tools, "_apply_board_design_rules", _boom)
+    monkeypatch.setattr("kicad_mcp.tools.pcb_rules_tools._apply_board_design_rules", _boom)
 
     server = build_server("pcb")
     await call_tool_text(server, "kicad_set_project", {"project_dir": str(sample_project)})

@@ -252,8 +252,6 @@ async def test_block_tools_take_only_what_lies_inside(
     """pcb_move_block and pcb_delete_block_copper act on a rectangle of layout."""
     from contextlib import contextmanager
 
-    from kicad_mcp.tools import pcb
-
     class Board:
         def __init__(self) -> None:
             self.updated: list[object] = []
@@ -286,8 +284,10 @@ async def test_block_tools_take_only_what_lies_inside(
     def transaction():  # noqa: ANN202
         yield board
 
-    monkeypatch.setattr(pcb, "get_board", lambda: board)
-    monkeypatch.setattr(pcb, "board_transaction", transaction)
+    for _module in ("pcb", "pcb_placement_tools", "pcb_edit_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.get_board", lambda: board)
+    for _module in ("pcb_placement_tools", "pcb_edit_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.board_transaction", transaction)
     server = build_server("full")
     box = {"x1_mm": 54, "y1_mm": 54, "x2_mm": 72, "y2_mm": 71}
 
@@ -324,8 +324,6 @@ async def test_block_tools_judge_arcs_by_their_curve(
     """An arc moves with its midpoint and counts as inside only if its bulge is."""
     from contextlib import contextmanager
 
-    from kicad_mcp.tools import pcb
-
     # Ends at y=0, bulging to y=5: inside a box spanning y -1..1 by its ends only.
     bulging = _Arc("arc-out", (0, 0), (5, 5), (10, 0))
     # Ends at y=0, bulging to y=0.5: wholly inside the same box.
@@ -360,8 +358,9 @@ async def test_block_tools_judge_arcs_by_their_curve(
     def transaction():  # noqa: ANN202
         yield board
 
-    monkeypatch.setattr(pcb, "get_board", lambda: board)
-    monkeypatch.setattr(pcb, "board_transaction", transaction)
+    for _module in ("pcb", "pcb_placement_tools"):
+        monkeypatch.setattr(f"kicad_mcp.tools.{_module}.get_board", lambda: board)
+    monkeypatch.setattr("kicad_mcp.tools.pcb_placement_tools.board_transaction", transaction)
     server = build_server("full")
     box = {"x1_mm": -1, "y1_mm": -1, "x2_mm": 11, "y2_mm": 1}
 
@@ -611,8 +610,6 @@ async def test_import_routes_builds_through_vias_and_refuses_partial_spans(
 
     from kipy.board_types import Net
 
-    from kicad_mcp.tools import pcb
-
     created: list[object] = []
 
     class Board:
@@ -623,8 +620,8 @@ async def test_import_routes_builds_through_vias_and_refuses_partial_spans(
     def transaction():  # noqa: ANN202
         yield Board()
 
-    monkeypatch.setattr(pcb, "board_transaction", transaction)
-    monkeypatch.setattr(pcb, "_find_net", lambda name: Net())
+    monkeypatch.setattr("kicad_mcp.tools.pcb_route_tools.board_transaction", transaction)
+    monkeypatch.setattr("kicad_mcp.tools.pcb_route_tools._find_net", lambda name: Net())
     server = build_server("full")
     routing = sample_project / "output" / "routing"
     routing.mkdir(parents=True, exist_ok=True)
