@@ -91,10 +91,51 @@ def _format_grouped(
     return "\n".join(lines)
 
 
+# kicad-cli runs the check without a file it cannot read and says so only in its
+# output; a report from such a run would look complete.
+_INCOMPLETE_MARKERS = ("could not compile custom design rules", "drc incomplete")
+
+
+def _run_check_report(
+    label: str, variants: list[list[str]], out_file: Path
+) -> tuple[Path, dict[str, object] | None, str | None]:
+    """Run a kicad-cli check that writes ``out_file`` and load what this run wrote.
+
+    The report of an earlier run is deleted first, so a failed run is an error and
+    never a stale result. The messages say "KiCad", not "kicad-cli": the server files
+    any error naming kicad-cli as "kicad-cli is not installed". The error carries
+    kicad-cli's output from the first command form (the later forms are fallbacks
+    for older kicad-cli versions).
+    """
+    out_file.unlink(missing_ok=True)
+    attempts: list[tuple[int, str, str]] = []
+    for variant in variants:
+        attempts.append(_run_cli_variants([variant]))
+        if out_file.exists():
+            break
+    code, stdout, stderr = attempts[0]
+    first_output = "\n".join(text.strip() for text in (stderr, stdout) if text.strip())
+    everything = "\n".join(f"{out}\n{err}" for _, out, err in attempts).lower()
+    if any(marker in everything for marker in _INCOMPLETE_MARKERS):
+        out_file.unlink(missing_ok=True)
+        return (
+            out_file,
+            None,
+            f"{label} did not run completely; KiCad said:\n{first_output}\n"
+            "Fix the project's .kicad_dru file (drc_list_rules / pcb_get_design_rules "
+            "show it), then run the check again.",
+        )
+    if not out_file.exists():
+        detail = first_output or f"KiCad exited with code {code} and printed nothing."
+        return out_file, None, f"KiCad wrote no {label} report.\n{detail}"
+    return out_file, _load_report(out_file), None
+
+
 def _run_drc_report(report_name: str) -> tuple[Path, dict[str, object] | None, str | None]:
     pcb_file = _get_pcb_file()
     out_file = _ensure_output_dir() / report_name
-    code, _, stderr = _run_cli_variants(
+    return _run_check_report(
+        "DRC",
         [
             [
                 "pcb",
@@ -119,17 +160,16 @@ def _run_drc_report(report_name: str) -> tuple[Path, dict[str, object] | None, s
                 "--severity-all",
                 "--exit-code-violations",
             ],
-        ]
+        ],
+        out_file,
     )
-    if not out_file.exists():
-        return out_file, None, stderr if code != 0 else "DRC report was not produced."
-    return out_file, _load_report(out_file), None
 
 
 def _run_erc_report(report_name: str) -> tuple[Path, dict[str, object] | None, str | None]:
     sch_file = _get_sch_file()
     out_file = _ensure_output_dir() / report_name
-    code, _, stderr = _run_cli_variants(
+    return _run_check_report(
+        "ERC",
         [
             [
                 "sch",
@@ -154,8 +194,6 @@ def _run_erc_report(report_name: str) -> tuple[Path, dict[str, object] | None, s
                 "--severity-all",
                 "--exit-code-violations",
             ],
-        ]
+        ],
+        out_file,
     )
-    if not out_file.exists():
-        return out_file, None, stderr if code != 0 else "ERC report was not produced."
-    return out_file, _load_report(out_file), None

@@ -66,9 +66,18 @@ async def test_every_rule_tool_writes_a_file_kicad_accepts(
     reset_config()
     server = build_server("full")
 
-    # The legacy file is refused by KiCad as it stands.
+    # The legacy file is refused by KiCad as it stands, and run_drc says so
+    # instead of returning an earlier report.
     output, report = _drc(kicad_cli_path, board)
     assert report is None and "Missing version statement" in output
+    (project / "output").mkdir(exist_ok=True)
+    (project / "output" / "drc_report.json").write_text('{"violations": []}', encoding="utf-8")
+    refused = await call_tool_text(server, "run_drc", {})
+    assert (
+        "DRC failed" in refused
+        and "CLI_UNAVAILABLE" not in refused
+        and "Missing version statement" in refused
+    ), refused
 
     for tool, args in (
         ("drc_rule_create", {"name": "gap", "constraint_type": "clearance", "min_value": 0.3}),
@@ -104,6 +113,8 @@ async def test_every_rule_tool_writes_a_file_kicad_accepts(
         assert "could not compile" not in output, f"after {tool}:\n{output}"
 
     written = rules.read_text(encoding="utf-8")
+    accepted = await call_tool_text(server, "run_drc", {})
+    assert accepted.startswith("DRC summary"), accepted
     assert written.startswith("# hand-written, keep me\n(version 1)\n")
     for rule in (
         "(rule gap",
