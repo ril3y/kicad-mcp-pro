@@ -51,6 +51,7 @@ def _write_nc_rule(
     """Write a net-class rule to the project's .kicad_dru file and return the path."""
     from ..utils.sexpr import _sexpr_string
     from .routing import _mm, _write_rule  # local import avoids a module cycle
+    from .routing_rules import _via_drill_rule
 
     via_d = max(0.4, clearance_mm * 2 + track_width_mm)
     via_drill = via_d * 0.55
@@ -60,7 +61,6 @@ def _write_nc_rule(
         f"(opt {_mm(track_width_mm)}) (max {_mm(track_width_mm)}))",
         f"  (constraint clearance (min {_mm(clearance_mm)}))",
         f"  (constraint via_diameter (min {_mm(via_d)}) (opt {_mm(via_d)}))",
-        f"  (constraint via_drill (min {_mm(via_drill)}) (opt {_mm(via_drill)}))",
     ]
     if diff_gap_mm is not None:
         constraints.append(
@@ -72,6 +72,7 @@ def _write_nc_rule(
             f"  (condition \"A.NetClass == '{net_class}'\")",
             *constraints,
             ")",
+            _via_drill_rule(net_class, via_drill, exact=False),
         ]
     )
     return str(_write_rule(name, body))

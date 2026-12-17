@@ -165,7 +165,7 @@ def sample_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_cli: Pa
 
     (project_dir / "demo.kicad_pro").write_text('{"meta": {"version": 1}}', encoding="utf-8")
     (project_dir / "demo.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
-    (project_dir / "demo.kicad_dru").write_text("(rules)\n", encoding="utf-8")
+    (project_dir / "demo.kicad_dru").write_text("(version 1)\n", encoding="utf-8")
     (project_dir / "demo.kicad_sch").write_text(
         (
             "(kicad_sch\n"

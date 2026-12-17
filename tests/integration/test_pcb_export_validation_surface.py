@@ -287,7 +287,7 @@ async def test_pcb_and_routing_surface(
     assert "Selected items" in selection
     assert "[truncated]" in board_text
     assert "ratsnest" in ratsnest.lower()
-    assert "(rules)" in rules
+    assert "(version 1)" in rules
 
     from kipy.proto.common.types.base_types_pb2 import DocumentSpecifier
 

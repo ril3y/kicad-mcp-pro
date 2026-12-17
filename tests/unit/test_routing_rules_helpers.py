@@ -86,15 +86,15 @@ def test_is_balanced_accepts_escaped_backslash_inside_string() -> None:
 
 def test_load_rules_content_returns_default_for_missing_file(tmp_path: Path) -> None:
     """Missing .kicad_dru is normal (first-time project) — return the empty
-    (rules) sexpr stub instead of raising."""
-    assert _load_rules_content(tmp_path / "absent.kicad_dru") == "(rules)\n"
+    (version 1) stub instead of raising."""
+    assert _load_rules_content(tmp_path / "absent.kicad_dru") == "(version 1)\n"
 
 
 def test_load_rules_content_returns_default_for_whitespace_only_file(tmp_path: Path) -> None:
     """A whitespace-only file is treated as empty and gets the stub."""
     path = tmp_path / "blank.kicad_dru"
     path.write_text("   \n\t\n", encoding="utf-8")
-    assert _load_rules_content(path) == "(rules)\n"
+    assert _load_rules_content(path) == "(version 1)\n"
 
 
 def test_load_rules_content_refuses_unbalanced_file(tmp_path: Path) -> None:
@@ -134,12 +134,18 @@ def test_upsert_rule_replaces_existing_rule() -> None:
     assert "0.20mm" not in final
 
 
-def test_upsert_rule_refuses_invalid_root_form() -> None:
-    """If the file has no root '(rules ...)' sexpr at all, we cannot decide
-    where to insert — raise so the caller surfaces it."""
+def test_upsert_rule_keeps_comments_and_adds_the_version() -> None:
+    """A file of comments only gets KiCad's (version 1) and the rule; the comment stays."""
     body = '(rule "Net class Foo"\n  (constraint clearance (min 0.20mm))\n)'
-    with pytest.raises(ValueError, match="does not contain a root"):
-        _upsert_rule("# just a comment, no parens", "Net class Foo", body)
+    updated = _upsert_rule("# just a comment, no parens", "Net class Foo", body)
+    assert updated.startswith("(version 1)\n# just a comment, no parens\n")
+    assert updated.rstrip().endswith(body)
+
+
+def test_upsert_rule_refuses_what_kicad_would_not_read() -> None:
+    body = '(rule "x" (constraint clearance (min 0.2mm)))'
+    with pytest.raises(ValueError, match="top level"):
+        _upsert_rule("not a rules file", "x", body)
 
 
 # --- _write_rule (end-to-end on real path resolution) ------------------------

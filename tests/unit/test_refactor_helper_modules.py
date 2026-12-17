@@ -152,12 +152,14 @@ def test_gate_history_rejects_newer_schema(tmp_path: Path) -> None:
 def test_routing_rules_load_upsert_and_write(sample_project: Path) -> None:
     path = routing_rules._rules_file_path()
     assert path == sample_project / "demo.kicad_dru"
-    assert routing_rules._load_rules_content(path) == "(rules)\n"
-    assert routing_rules._load_rules_content(sample_project / "missing.kicad_dru") == "(rules)\n"
+    assert routing_rules._load_rules_content(path) == "(version 1)\n"
+    assert routing_rules._load_rules_content(sample_project / "missing.kicad_dru") == (
+        "(version 1)\n"
+    )
     assert routing_rules._mm(0.127) == "0.1270mm"
 
     rule = '(rule "min-width" (constraint track_width (min 0.2000mm)))'
-    inserted = routing_rules._upsert_rule("(rules)\n", "min-width", rule)
+    inserted = routing_rules._upsert_rule("(version 1)\n", "min-width", rule)
     assert rule in inserted
 
     replacement = '(rule "min-width" (constraint track_width (min 0.2500mm)))'
@@ -173,7 +175,7 @@ def test_routing_rules_load_upsert_and_write(sample_project: Path) -> None:
     bad.write_text('(rules (rule "unterminated")', encoding="utf-8")
     with pytest.raises(ValueError, match="unbalanced parentheses"):
         routing_rules._load_rules_content(bad)
-    with pytest.raises(ValueError, match="root"):
+    with pytest.raises(ValueError, match="top level"):
         routing_rules._upsert_rule("not a rules file", "x", '(rule "x")')
 
 

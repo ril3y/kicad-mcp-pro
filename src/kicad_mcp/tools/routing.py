@@ -726,10 +726,10 @@ def register(mcp: FastMCP) -> None:
             [
                 f"(rule {_sexpr_string(rule_name)}",
                 f'  (condition "{condition}")',
+                # The length the delay works out to. KiCad has no "delay" constraint,
+                # and a rule holds one length constraint.
                 f"  (constraint length (min {_mm(max(target_mm - tolerance_mm, 0.0))}) "
                 f"(opt {_mm(target_mm)}) (max {_mm(target_mm + tolerance_mm)}))",
-                f"  (constraint delay (min {max(target_delay_ps - tolerance_ps, 0.0):.3f}ps) "
-                f"(opt {target_delay_ps:.3f}ps) (max {target_delay_ps + tolerance_ps:.3f}ps))",
                 ")",
             ]
         )

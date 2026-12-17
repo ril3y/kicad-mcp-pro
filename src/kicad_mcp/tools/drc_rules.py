@@ -12,13 +12,14 @@ from mcp.server.fastmcp import FastMCP
 from ..config import get_config
 from ..utils.dru import (
     SExprNode,
-    delete_rule,
-    dump_dru,
+    dump_rule,
     find_rule,
     iter_rule_nodes,
     parse_dru,
-    upsert_rule,
+    remove_rule_text,
+    set_rule_text,
 )
+from ..utils.files import write_atomic
 from .metadata import headless_compatible
 
 
@@ -111,12 +112,37 @@ def _rule_payload(rule: SExprNode, state: dict[str, object]) -> dict[str, object
     return payload
 
 
-def _coerce_constraint_value(value: float | str | None) -> str | None:
+# KiCad reads these constraints' values without units (pcbnew/drc/drc_rule_parser.cpp);
+# track_angle takes a bare number as degrees. Every other value needs a unit, or KiCad
+# refuses the whole rules file ("Missing units").
+_UNITLESS_CONSTRAINTS = frozenset(
+    {
+        "hole_aspect_ratio",
+        "via_count",
+        "min_resolved_spokes",
+        "microvia_stack_depth",
+        "via_dangling",
+        "bridged_mask",
+        "track_angle",
+    }
+)
+
+
+def _coerce_constraint_value(value: float | str | None, constraint_type: str = "") -> str | None:
+    """The value as KiCad reads it: a bare number is millimetres unless the
+    constraint is unitless. Text is passed on as written (e.g. "0.2mm", "8mil")."""
     if value is None:
         return None
     if isinstance(value, str):
-        return value.strip()
-    return f"{value}"
+        text = value.strip()
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+        return _coerce_constraint_value(number, constraint_type)
+    if constraint_type in _UNITLESS_CONSTRAINTS:
+        return f"{value:g}"
+    return f"{value:g}mm"
 
 
 def _build_constraint_node(
@@ -127,8 +153,8 @@ def _build_constraint_node(
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", constraint_type):
         raise ValueError("constraint_type must be a simple KiCad rule atom such as clearance.")
     node: SExprNode = ["constraint", constraint_type]
-    min_atom = _coerce_constraint_value(min_value)
-    max_atom = _coerce_constraint_value(max_value)
+    min_atom = _coerce_constraint_value(min_value, constraint_type)
+    max_atom = _coerce_constraint_value(max_value, constraint_type)
     if min_atom is not None:
         node.append(["min", min_atom])
     if max_atom is not None:
@@ -186,9 +212,9 @@ def register(mcp: FastMCP) -> None:
             ["severity", severity],
         ]
         path = _rules_file_path()
-        root = parse_dru(_load_rules_content(path))
-        upsert_rule(root, rule_node)
-        path.write_text(dump_dru(root), encoding="utf-8")
+        updated = set_rule_text(_load_rules_content(path), name, dump_rule(rule_node))
+        parse_dru(updated)  # never write a file KiCad would refuse
+        write_atomic(path, updated)
         state = _load_drc_state()
         cast(dict[str, bool], state.setdefault("enabled", {}))[name] = True
         cast(dict[str, str], state.setdefault("severity", {}))[name] = severity
@@ -202,10 +228,10 @@ def register(mcp: FastMCP) -> None:
         from .routing_rules import _load_rules_content, _rules_file_path
 
         path = _rules_file_path()
-        root = parse_dru(_load_rules_content(path))
-        if not delete_rule(root, rule_name):
+        updated, found = remove_rule_text(_load_rules_content(path), rule_name)
+        if not found:
             raise ValueError(f"Rule '{rule_name}' was not found.")
-        path.write_text(dump_dru(root), encoding="utf-8")
+        write_atomic(path, updated)
         state = _load_drc_state()
         cast(dict[str, bool], state.setdefault("enabled", {})).pop(rule_name, None)
         cast(dict[str, str], state.setdefault("severity", {})).pop(rule_name, None)
@@ -244,8 +270,9 @@ def register(mcp: FastMCP) -> None:
             "severity",
             ["severity", "ignore" if not enabled else existing_severity],
         )
-        upsert_rule(root, replacement)
-        path.write_text(dump_dru(root), encoding="utf-8")
+        updated = set_rule_text(_load_rules_content(path), rule_name, dump_rule(replacement))
+        parse_dru(updated)
+        write_atomic(path, updated)
         _save_drc_state(state)
         state_text = "enabled" if enabled else "disabled"
         return f"Custom DRC rule '{rule_name}' {state_text}."
