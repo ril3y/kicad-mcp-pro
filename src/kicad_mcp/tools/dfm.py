@@ -16,7 +16,7 @@ from ..connection import KiCadConnectionError, get_board
 from ..utils.layers import is_copper_layer
 from ..utils.sexpr import _extract_block
 from ..utils.units import nm_to_mm
-from .export_support import _ensure_output_dir, _get_pcb_file, _run_cli_variants
+from .export_support import _ensure_output_dir, _get_pcb_file
 from .metadata import headless_compatible
 
 logger = structlog.get_logger(__name__)
@@ -127,38 +127,11 @@ def _board_metrics() -> dict[str, float | int | None]:
 
 
 def _run_drc_report(report_name: str) -> tuple[Path, dict[str, Any] | None, str | None]:
-    pcb_file = _get_pcb_file()
-    out_file = _ensure_output_dir() / report_name
-    code, _, stderr = _run_cli_variants(
-        [
-            [
-                "pcb",
-                "drc",
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-                str(pcb_file),
-            ],
-            [
-                "pcb",
-                "drc",
-                "--input",
-                str(pcb_file),
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-            ],
-        ]
-    )
-    if not out_file.exists():
-        return out_file, None, stderr if code != 0 else "DRC report was not produced."
-    return out_file, cast(dict[str, Any], json.loads(out_file.read_text(encoding="utf-8"))), None
+    """DRC through the shared runner, which never returns an earlier run's report."""
+    from .validation_reports import _run_drc_report as run
+
+    path, report, error = run(report_name)
+    return path, cast("dict[str, Any] | None", report), error
 
 
 def _outline_bounds_mm(content: str) -> tuple[float, float, float, float] | None:

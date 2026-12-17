@@ -164,3 +164,29 @@ def test_write_rule_creates_file_when_missing(tmp_path: Path) -> None:
     content = path.read_text(encoding="utf-8")
     assert "Net class Bar" in content
     assert _is_balanced(content)
+
+
+# --- which rules file (Codex High 3) -----------------------------------------
+
+
+def test_the_rules_file_is_the_active_boards_not_the_first_in_the_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """KiCad reads <board name>.kicad_dru; a.kicad_dru belongs to another board."""
+    from kicad_mcp.config import reset_config
+    from kicad_mcp.tools.routing_rules import _rules_file_path, _write_rule
+
+    for name in ("a.kicad_pcb", "z.kicad_pcb", "proj.kicad_pro"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    (tmp_path / "a.kicad_dru").write_text("(version 1)\n# board a\n", encoding="utf-8")
+    monkeypatch.setenv("KICAD_MCP_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setenv("KICAD_MCP_PCB_FILE", str(tmp_path / "z.kicad_pcb"))
+    reset_config()
+    try:
+        assert _rules_file_path() == tmp_path / "z.kicad_dru"
+        _write_rule("x", '(rule "x" (constraint clearance (min 0.2mm)))')
+        assert (tmp_path / "a.kicad_dru").read_text(encoding="utf-8") == "(version 1)\n# board a\n"
+        assert '(rule "x"' in (tmp_path / "z.kicad_dru").read_text(encoding="utf-8")
+    finally:
+        monkeypatch.undo()
+        reset_config()

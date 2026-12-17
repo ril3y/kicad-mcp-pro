@@ -940,11 +940,16 @@ def register(mcp: FastMCP) -> None:
         if cfg.project_dir is None:
             return "No active project is configured."
 
-        matches = sorted(cfg.project_dir.glob("*.kicad_dru"))
-        if not matches:
-            return "No .kicad_dru design rules file was found in the active project."
+        from .routing_rules import _rules_file_path
 
-        content = matches[0].read_text(encoding="utf-8", errors="ignore")
+        try:
+            path = _rules_file_path()
+        except ValueError as exc:
+            return str(exc)
+        if not path.exists():
+            return f"The active board has no design rules file ({path.name})."
+
+        content = path.read_text(encoding="utf-8", errors="ignore")
         if len(content) > cfg.max_text_response_chars:
             content = f"{content[: cfg.max_text_response_chars]}\n... [truncated]"
         return content

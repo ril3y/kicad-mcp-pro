@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import uuid
 from pathlib import Path
 from typing import cast
 
@@ -95,29 +97,59 @@ def _format_grouped(
 # output; a report from such a run would look complete.
 _INCOMPLETE_MARKERS = ("could not compile custom design rules", "drc incomplete")
 
+# Exit codes of a check that ran to the end: no violations, or violations found
+# (KiCad include/cli/exit_codes.h, with --exit-code-violations).
+_COMPLETED_EXIT_CODES = (0, 5)
+
+_OUT = "{report}"  # stands for the report path in a command form
+
 
 def _run_check_report(
     label: str, variants: list[list[str]], out_file: Path
 ) -> tuple[Path, dict[str, object] | None, str | None]:
-    """Run a kicad-cli check that writes ``out_file`` and load what this run wrote.
+    """Run a kicad-cli check and return the report that this run wrote.
 
-    The report of an earlier run is deleted first, so a failed run is an error and
-    never a stale result. The messages say "KiCad", not "kicad-cli": the server files
-    any error naming kicad-cli as "kicad-cli is not installed". The error carries
-    kicad-cli's output from the first command form (the later forms are fallbacks
-    for older kicad-cli versions).
+    Each command form writes to a path of its own, and only a report from a run that
+    completed (exit code 0 or 5) and holds a JSON object is taken and moved to
+    ``out_file``. So a failed run is an error, never an earlier report, and two runs
+    at once cannot read each other's file. After a failed run ``out_file`` is
+    removed: a report left there would no longer describe the board.
+
+    The messages say "KiCad", not "kicad-cli": the server files any error naming
+    kicad-cli as "kicad-cli is not installed". The error carries the output of the
+    first command form (the later forms are fallbacks for older kicad-cli versions).
     """
-    out_file.unlink(missing_ok=True)
     attempts: list[tuple[int, str, str]] = []
+    unreadable: str | None = None
     for variant in variants:
-        attempts.append(_run_cli_variants([variant]))
-        if out_file.exists():
-            break
+        scratch = out_file.with_name(f".{out_file.stem}.{uuid.uuid4().hex}.json")
+        try:
+            code, stdout, stderr = _run_cli_variants(
+                [[str(scratch) if arg == _OUT else arg for arg in variant]]
+            )
+            attempts.append((code, stdout, stderr))
+            if any(m in f"{stdout}\n{stderr}".lower() for m in _INCOMPLETE_MARKERS):
+                break
+            if code not in _COMPLETED_EXIT_CODES or not scratch.exists():
+                continue
+            try:
+                report = json.loads(scratch.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                unreadable = f"KiCad wrote a {label} report that cannot be read ({exc})."
+                continue
+            if not isinstance(report, dict):
+                unreadable = f"KiCad wrote a {label} report that is not a JSON object."
+                continue
+            os.replace(scratch, out_file)
+            return out_file, cast(dict[str, object], report), None
+        finally:
+            scratch.unlink(missing_ok=True)
+
+    out_file.unlink(missing_ok=True)
     code, stdout, stderr = attempts[0]
     first_output = "\n".join(text.strip() for text in (stderr, stdout) if text.strip())
     everything = "\n".join(f"{out}\n{err}" for _, out, err in attempts).lower()
     if any(marker in everything for marker in _INCOMPLETE_MARKERS):
-        out_file.unlink(missing_ok=True)
         return (
             out_file,
             None,
@@ -125,75 +157,29 @@ def _run_check_report(
             "Fix the project's .kicad_dru file (drc_list_rules / pcb_get_design_rules "
             "show it), then run the check again.",
         )
-    if not out_file.exists():
-        detail = first_output or f"KiCad exited with code {code} and printed nothing."
-        return out_file, None, f"KiCad wrote no {label} report.\n{detail}"
-    return out_file, _load_report(out_file), None
+    if unreadable is not None:
+        return out_file, None, unreadable
+    detail = first_output or "KiCad printed nothing."
+    return out_file, None, f"KiCad wrote no {label} report (exit code {code}).\n{detail}"
 
 
 def _run_drc_report(report_name: str) -> tuple[Path, dict[str, object] | None, str | None]:
-    pcb_file = _get_pcb_file()
+    pcb_file = str(_get_pcb_file())
     out_file = _ensure_output_dir() / report_name
+    flags = ["--output", _OUT, "--format", "json", "--severity-all", "--exit-code-violations"]
     return _run_check_report(
         "DRC",
-        [
-            [
-                "pcb",
-                "drc",
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-                str(pcb_file),
-            ],
-            [
-                "pcb",
-                "drc",
-                "--input",
-                str(pcb_file),
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-            ],
-        ],
+        [["pcb", "drc", *flags, pcb_file], ["pcb", "drc", "--input", pcb_file, *flags]],
         out_file,
     )
 
 
 def _run_erc_report(report_name: str) -> tuple[Path, dict[str, object] | None, str | None]:
-    sch_file = _get_sch_file()
+    sch_file = str(_get_sch_file())
     out_file = _ensure_output_dir() / report_name
+    flags = ["--output", _OUT, "--format", "json", "--severity-all", "--exit-code-violations"]
     return _run_check_report(
         "ERC",
-        [
-            [
-                "sch",
-                "erc",
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-                str(sch_file),
-            ],
-            [
-                "sch",
-                "erc",
-                "--input",
-                str(sch_file),
-                "--output",
-                str(out_file),
-                "--format",
-                "json",
-                "--severity-all",
-                "--exit-code-violations",
-            ],
-        ],
+        [["sch", "erc", *flags, sch_file], ["sch", "erc", "--input", sch_file, *flags]],
         out_file,
     )

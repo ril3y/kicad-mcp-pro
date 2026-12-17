@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -349,7 +350,9 @@ async def test_run_drc_reads_json_report(sample_project, monkeypatch) -> None:
 
     def fake_run(cmd, *args: object, **kwargs: object):
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(
+        # kicad-cli writes where --output says; each run is given a path of its own.
+        written = Path(cmd[cmd.index("--output") + 1]) if "--output" in cmd else report_path
+        written.write_text(
             json.dumps(
                 {
                     "violations": [{"severity": "error", "description": "Clearance"}],

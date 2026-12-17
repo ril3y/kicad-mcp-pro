@@ -11,6 +11,8 @@ from mcp.server.fastmcp import FastMCP
 
 from ..config import get_config
 from ..utils.dru import (
+    KICAD_CONSTRAINTS,
+    UNITLESS_CONSTRAINTS,
     SExprNode,
     dump_rule,
     find_rule,
@@ -112,22 +114,6 @@ def _rule_payload(rule: SExprNode, state: dict[str, object]) -> dict[str, object
     return payload
 
 
-# KiCad reads these constraints' values without units (pcbnew/drc/drc_rule_parser.cpp);
-# track_angle takes a bare number as degrees. Every other value needs a unit, or KiCad
-# refuses the whole rules file ("Missing units").
-_UNITLESS_CONSTRAINTS = frozenset(
-    {
-        "hole_aspect_ratio",
-        "via_count",
-        "min_resolved_spokes",
-        "microvia_stack_depth",
-        "via_dangling",
-        "bridged_mask",
-        "track_angle",
-    }
-)
-
-
 def _coerce_constraint_value(value: float | str | None, constraint_type: str = "") -> str | None:
     """The value as KiCad reads it: a bare number is millimetres unless the
     constraint is unitless. Text is passed on as written (e.g. "0.2mm", "8mil")."""
@@ -140,7 +126,7 @@ def _coerce_constraint_value(value: float | str | None, constraint_type: str = "
         except ValueError:
             return text
         return _coerce_constraint_value(number, constraint_type)
-    if constraint_type in _UNITLESS_CONSTRAINTS:
+    if constraint_type in UNITLESS_CONSTRAINTS:
         return f"{value:g}"
     return f"{value:g}mm"
 
@@ -152,6 +138,13 @@ def _build_constraint_node(
 ) -> SExprNode:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", constraint_type):
         raise ValueError("constraint_type must be a simple KiCad rule atom such as clearance.")
+    if constraint_type not in KICAD_CONSTRAINTS:
+        # One constraint KiCad does not know makes it refuse the whole file, and
+        # then no DRC runs for the project.
+        raise ValueError(
+            f"KiCad has no '{constraint_type}' constraint. It knows: "
+            f"{', '.join(sorted(KICAD_CONSTRAINTS))}."
+        )
     node: SExprNode = ["constraint", constraint_type]
     min_atom = _coerce_constraint_value(min_value, constraint_type)
     max_atom = _coerce_constraint_value(max_value, constraint_type)

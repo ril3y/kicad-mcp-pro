@@ -2034,11 +2034,16 @@ def _apply_board_design_rules(payload: SetDesignRulesInput) -> Path:
     Raises ``OSError`` or ``ValueError`` on failure (caller surfaces as a
     non-success MCP response).
     """
+    from ..utils.files import write_atomic
     from .routing_rules import _load_rules_content, _rules_file_path, _upsert_rule
 
     path = _rules_file_path()
     content = _load_rules_content(path)
-    for rule_name, condition, constraints in _board_design_rule_definitions(payload):
+    # Board minimums are defaults: they go ahead of every other rule, so that net-class
+    # and hand-written rules, which KiCad lets override earlier ones, keep their own
+    # limits. A net class set below a board minimum therefore is not held to that
+    # minimum. Placed in reverse so they end up in their listed order.
+    for rule_name, condition, constraints in reversed(_board_design_rule_definitions(payload)):
         rule_body = "\n".join(
             [
                 f"(rule {_sexpr_string(rule_name)}",
@@ -2047,8 +2052,8 @@ def _apply_board_design_rules(payload: SetDesignRulesInput) -> Path:
                 ")",
             ]
         )
-        content = _upsert_rule(content, rule_name, rule_body)
-    path.write_text(content, encoding="utf-8")
+        content = _upsert_rule(content, rule_name, rule_body, first=True)
+    write_atomic(path, content)
     return path
 
 

@@ -133,3 +133,112 @@ async def test_every_rule_tool_writes_a_file_kicad_accepts(
     assert "inner_plane_domain_gap" in written  # the existing rule survived the repair
     for invalid in ("via_drill", "(constraint delay"):
         assert invalid not in written
+
+
+_VIA = """  (net 0 "")
+  (net 1 "N1")
+  (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1)
+    (uuid "11111111-2222-3333-4444-555555555555"))
+)
+"""
+
+_CLASS = (
+    "route_set_net_class_rules",
+    {
+        "net_class": "Default",
+        "width_mm": 0.25,
+        "clearance_mm": 0.2,
+        "via_diameter_mm": 0.6,
+        "via_drill_mm": 0.4,
+    },
+)
+_FLOOR = ("pcb_set_design_rules", {"min_via_drill_mm": 0.25, "min_via_diameter_mm": 0.5})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "calls",
+    [(_CLASS, _FLOOR), (_FLOOR, _CLASS), (_CLASS, _FLOOR, _CLASS), (_CLASS, _FLOOR, _FLOOR)],
+    ids=["class-then-floor", "floor-then-class", "class-again", "floor-again"],
+)
+async def test_a_board_minimum_does_not_silence_a_net_class_via_drill(
+    kicad_cli_path: Path,  # noqa: F811 - the fixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calls: tuple[tuple[str, dict[str, object]], ...],
+) -> None:
+    """Codex High 2, on a board with a real via: its 0.30 mm drill breaks the class's
+    0.40 mm, whichever tool wrote last. KiCad lets the later rule win."""
+    from kicad_mcp.server import build_server
+
+    project = tmp_path / "project"
+    board = _write_minimal_project(project)
+    text = board.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    board.write_text(text[:-1] + _VIA, encoding="utf-8")
+    monkeypatch.setenv("KICAD_MCP_PROJECT_DIR", str(project))
+    monkeypatch.setenv("KICAD_MCP_KICAD_CLI", str(kicad_cli_path))
+    reset_config()
+    server = build_server("full")
+
+    def drill_violations() -> list[dict[str, object]]:
+        output, report = _drc(kicad_cli_path, board)
+        assert report is not None, output
+        found = report["violations"]
+        assert isinstance(found, list)
+        return [v for v in found if v["type"] == "drill_out_of_range"]
+
+    # The board minimum alone has nothing against this via.
+    await call_tool_text(server, *_FLOOR)
+    assert drill_violations() == []
+    (project / f"{board.stem}.kicad_dru").unlink()
+
+    for tool, args in calls:
+        await call_tool_text(server, tool, args)
+    found = drill_violations()
+    assert len(found) == 1, (project / f"{board.stem}.kicad_dru").read_text(encoding="utf-8")
+    assert "Via" in json.dumps(found[0]["items"])
+
+
+_OLD_GENERATED = """(rules
+  (rule "Net class Power"
+    (condition "A.NetClass == 'Power'")
+    (constraint track_width (min 0.5000mm) (opt 0.5000mm) (max 0.5000mm))
+    (constraint via_drill (min 0.4000mm) (opt 0.4000mm) (max 0.4000mm)))
+  (rule "Time-domain tune CLK"
+    (condition "A.NetName == 'CLK'")
+    (constraint length (min 19.0000mm) (opt 20.0000mm) (max 21.0000mm))
+    (constraint delay (min 110.000ps) (opt 120.000ps) (max 130.000ps)))
+  (rule gap
+    (condition "A.Type != 'none'")
+    (constraint clearance (min 0.3))))
+"""
+
+
+@pytest.mark.anyio
+async def test_a_file_older_versions_generated_is_usable_after_one_edit(
+    kicad_cli_path: Path,  # noqa: F811 - the fixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex Medium 5: via_drill, delay and bare numbers from older versions."""
+    from kicad_mcp.server import build_server
+
+    project = tmp_path / "project"
+    board = _write_minimal_project(project)
+    rules = project / f"{board.stem}.kicad_dru"
+    rules.write_text(_OLD_GENERATED, encoding="utf-8")
+    monkeypatch.setenv("KICAD_MCP_PROJECT_DIR", str(project))
+    monkeypatch.setenv("KICAD_MCP_KICAD_CLI", str(kicad_cli_path))
+    reset_config()
+    server = build_server("full")
+
+    await call_tool_text(
+        server, "drc_rule_create", {"name": "x", "constraint_type": "hole_size", "min_value": 0.2}
+    )
+    output, report = _drc(kicad_cli_path, board)
+    assert report is not None, f"{output}\n{rules.read_text(encoding='utf-8')}"
+    refused = await call_tool_text(
+        server, "drc_rule_create", {"name": "y", "constraint_type": "via_drill", "min_value": 0.2}
+    )
+    assert "KiCad has no 'via_drill' constraint" in refused

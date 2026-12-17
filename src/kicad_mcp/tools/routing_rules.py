@@ -9,44 +9,42 @@ from ..utils.sexpr import _sexpr_string
 
 
 def _rules_file_path() -> Path:
+    """The rules file KiCad reads for the active board.
+
+    KiCad takes the board's file name with the .kicad_dru extension, in the project
+    folder (BOARD::GetDesignRulesPath), so another board's rules file in the same
+    folder is never the one to edit.
+    """
     cfg = get_config()
     if cfg.project_dir is None:
         raise ValueError(
             "No project directory is configured. Call kicad_set_project() "
             "before editing routing rules."
         )
-
-    existing = sorted(cfg.project_dir.glob("*.kicad_dru"))
-    if existing:
-        return existing[0]
-
+    if cfg.pcb_file is not None:
+        return cfg.project_dir / f"{cfg.pcb_file.stem}.kicad_dru"
     if cfg.project_file is not None:
         return cfg.project_dir / f"{cfg.project_file.stem}.kicad_dru"
+    existing = sorted(cfg.project_dir.glob("*.kicad_dru"))
+    if len(existing) == 1:
+        return existing[0]
+    if existing:
+        raise ValueError(
+            "No board is configured and the project folder has several .kicad_dru files "
+            f"({', '.join(p.name for p in existing)}). Call kicad_set_project() with the board."
+        )
     return cfg.project_dir / "design_rules.kicad_dru"
 
 
 def _is_balanced(content: str) -> bool:
-    depth = 0
-    in_string = False
-    escaped = False
-    for char in content:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0 and not in_string
+    """Whether ``content`` reads as rules-file forms (KiCad's comments and strings)."""
+    from ..utils.dru import check_dru_text
+
+    try:
+        check_dru_text(content)
+    except ValueError:
+        return False
+    return True
 
 
 def _load_rules_content(path: Path) -> str:
@@ -62,16 +60,17 @@ def _load_rules_content(path: Path) -> str:
     return content
 
 
-def _upsert_rule(content: str, rule_name: str, rule_body: str) -> str:
+def _upsert_rule(content: str, rule_name: str, rule_body: str, *, first: bool = False) -> str:
     """``content`` with ``rule_name`` replaced by ``rule_body`` (or added), in KiCad's
-    form; the rest of the file is kept as written."""
+    form; the rest of the file is kept as written. ``first`` places a general default
+    ahead of every other rule (see ``set_rule_text``)."""
     from ..utils.dru import rule_texts, set_rule_text
 
     # A body may hold more than one rule (a rule has one condition, so e.g. a net
     # class's via drill needs its own); each replaces the rule of its own name.
     updated = content
     for name, text in rule_texts(rule_body) or [(rule_name, rule_body)]:
-        updated = set_rule_text(updated, name, text)
+        updated = set_rule_text(updated, name, text, first=first)
     if not _is_balanced(updated):
         raise ValueError(f"Refusing to write invalid design rules after updating {rule_name}.")
     return updated

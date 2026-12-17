@@ -14,6 +14,7 @@ elsewhere in the file are kept.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import cast
 
 from .sexpr import _sexpr_string
@@ -25,14 +26,28 @@ type SExprValue = SExprAtom | SExprNode
 _SAFE_ATOM = re.compile(r"^[A-Za-z0-9_+./:-]+$")
 
 
+@dataclass(frozen=True)
+class _Token:
+    kind: str  # "(", ")", "atom" or "string"
+    text: str
+    start: int
+    end: int
+
+
 def _starts_line(content: str, index: int) -> bool:
     """Whether only blanks precede ``index`` on its line (a ``#`` there is a comment)."""
     line_start = content.rfind("\n", 0, index) + 1
     return not content[line_start:index].strip()
 
 
-def _tokenize(content: str) -> list[str]:
-    tokens: list[str] = []
+def _lex(content: str) -> list[_Token]:
+    """The file's tokens with their positions; the one lexer for every reader here.
+
+    As in KiCad's lexer, a line whose first non-blank character is ``#`` is a comment
+    at any depth, so parentheses in it count for nothing. A quoted atom stays an atom,
+    even "(" or ")".
+    """
+    tokens: list[_Token] = []
     index = 0
     while index < len(content):
         char = content[index]
@@ -44,7 +59,7 @@ def _tokenize(content: str) -> list[str]:
             index = len(content) if newline < 0 else newline + 1
             continue
         if char in {"(", ")"}:
-            tokens.append(char)
+            tokens.append(_Token(char, char, index, index + 1))
             index += 1
             continue
         if char == '"':
@@ -59,7 +74,7 @@ def _tokenize(content: str) -> list[str]:
                 elif current == "\\":
                     escaped = True
                 elif current == '"':
-                    tokens.append("".join(buffer))
+                    tokens.append(_Token("string", "".join(buffer), index, cursor + 1))
                     index = cursor + 1
                     break
                 else:
@@ -72,44 +87,45 @@ def _tokenize(content: str) -> list[str]:
         while (
             cursor < len(content)
             and not content[cursor].isspace()
-            and content[cursor]
-            not in {
-                "(",
-                ")",
-            }
+            and content[cursor] not in {"(", ")"}
         ):
             cursor += 1
-        tokens.append(content[index:cursor])
+        tokens.append(_Token("atom", content[index:cursor], index, cursor))
         index = cursor
     return tokens
 
 
-def _parse_expression(tokens: list[str], start_index: int = 0) -> tuple[SExprValue, int]:
-    current_item = tokens[start_index]
-    if current_item != "(":
-        return current_item, start_index + 1
+def _parse_expression(tokens: list[_Token], start_index: int = 0) -> tuple[SExprValue, int]:
+    token = tokens[start_index]
+    if token.kind == ")":
+        raise ValueError("Unbalanced parentheses in .kicad_dru content.")
+    if token.kind != "(":
+        return token.text, start_index + 1
 
     index = start_index + 1
     result: SExprNode = []
     while index < len(tokens):
-        current_item = tokens[index]
-        if current_item == ")":
+        if tokens[index].kind == ")":
             return result, index + 1
         child, index = _parse_expression(tokens, index)
         result.append(child)
     raise ValueError("Unbalanced parentheses in .kicad_dru content.")
 
 
-def _parse_forms(content: str) -> list[SExprValue]:
-    tokens = _tokenize(content)
-    forms: list[SExprValue] = []
+def _top_level(content: str) -> list[tuple[int, int, SExprValue]]:
+    """(start, end, form) of each top-level form, from one pass of the lexer."""
+    tokens = _lex(content)
+    found: list[tuple[int, int, SExprValue]] = []
     index = 0
     while index < len(tokens):
-        if tokens[index] == ")":
-            raise ValueError("Unbalanced parentheses in .kicad_dru content.")
-        form, index = _parse_expression(tokens, index)
-        forms.append(form)
-    return forms
+        form, after = _parse_expression(tokens, index)
+        found.append((tokens[index].start, tokens[after - 1].end, form))
+        index = after
+    return found
+
+
+def _parse_forms(content: str) -> list[SExprValue]:
+    return [form for _, _, form in _top_level(content)]
 
 
 def _is_legacy_wrapper(forms: list[SExprValue]) -> bool:
@@ -222,73 +238,165 @@ def delete_rule(root: SExprNode, name: str) -> bool:
     return False
 
 
-def _top_level_spans(content: str) -> list[tuple[int, int]]:
-    """(start, end) of each top-level ``( ... )`` form, skipping strings and comments."""
-    spans: list[tuple[int, int]] = []
-    depth = 0
-    start = 0
-    index = 0
-    while index < len(content):
-        char = content[index]
-        if char == '"':
-            index += 1
-            while index < len(content) and content[index] != '"':
-                index += 2 if content[index] == "\\" else 1
-        elif char == "#" and depth == 0 and _starts_line(content, index):
-            newline = content.find("\n", index)
-            index = len(content) if newline < 0 else newline
-        elif char == "(":
-            if depth == 0:
-                start = index
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                spans.append((start, index + 1))
-            elif depth < 0:
-                raise ValueError("Unbalanced parentheses in .kicad_dru content.")
-        index += 1
-    if depth != 0:
-        raise ValueError("Unbalanced parentheses in .kicad_dru content.")
-    return spans
+# Constraint names KiCad's rules parser knows (pcbnew/drc/drc_rule_parser.cpp).
+KICAD_CONSTRAINTS = frozenset(
+    """assertion clearance hole_clearance edge_clearance physical_clearance
+    physical_hole_clearance courtyard_clearance silk_clearance hole_size hole_to_hole
+    track_width track_angle track_segment_length annular_width disallow zone_connection
+    thermal_relief_gap thermal_spoke_width min_resolved_spokes microvia_stack_depth
+    hole_aspect_ratio solder_mask_expansion solder_mask_sliver solder_paste_abs_margin
+    solder_paste_rel_margin length net_chain_length skew via_count via_dangling
+    via_diameter diff_pair_gap diff_pair_uncoupled bridged_mask""".split()
+)
+
+# Values KiCad reads without units; track_angle takes a bare number as degrees.
+UNITLESS_CONSTRAINTS = frozenset(
+    {
+        "hole_aspect_ratio",
+        "via_count",
+        "min_resolved_spokes",
+        "microvia_stack_depth",
+        "via_dangling",
+        "bridged_mask",
+        "track_angle",
+    }
+)
+
+_BARE_NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
+
+
+def _children(rule: SExprNode, head: str) -> list[SExprNode]:
+    return [c for c in rule[2:] if isinstance(c, list) and c[:1] == [head]]
+
+
+def _with_units(constraint: SExprNode) -> SExprNode:
+    """``constraint`` with "mm" on bare min/opt/max numbers where KiCad needs a unit."""
+    if constraint[1:2] and constraint[1] in UNITLESS_CONSTRAINTS:
+        return constraint
+    fixed: SExprNode = []
+    for part in constraint:
+        if (
+            isinstance(part, list)
+            and part[:1] in (["min"], ["opt"], ["max"])
+            and len(part) == 2
+            and isinstance(part[1], str)
+            and _BARE_NUMBER.fullmatch(part[1])
+        ):
+            fixed.append([part[0], f"{part[1]}mm"])
+        else:
+            fixed.append(part)
+    return fixed
+
+
+def _repair_rule(rule: SExprNode, existing: set[str]) -> list[SExprNode]:
+    """``rule`` as KiCad reads it, followed by any rule split out of it.
+
+    Earlier versions of this server wrote ``via_drill`` (KiCad has none; a via's
+    drill is ``hole_size`` limited to vias, in its own rule), a ``delay`` constraint
+    next to the length it works out to (dropped), and bare numbers (given "mm").
+    Constraints this server never wrote are left as they are: KiCad's list changes
+    between versions, and run_drc reports what KiCad refuses in KiCad's own words.
+    """
+    name = rule_name(rule)
+    kept: SExprNode = rule[:2]
+    split: list[SExprNode] = []
+    has_length = any(c[1:2] == ["length"] for c in _children(rule, "constraint"))
+    for part in rule[2:]:
+        if not (isinstance(part, list) and part[:1] == ["constraint"] and len(part) > 1):
+            kept.append(part)
+            continue
+        kind = part[1]
+        if kind == "via_drill":
+            drill_name = f"{name} via drill"
+            if drill_name not in existing:
+                conditions = [c[1] for c in _children(rule, "condition") if len(c) > 1]
+                if len(conditions) == 1 and isinstance(conditions[0], str):
+                    condition = f"{conditions[0]} && A.Type == 'Via'"
+                else:
+                    condition = "A.Type == 'Via'"
+                split.append(
+                    [
+                        "rule",
+                        drill_name,
+                        *_children(rule, "layer"),
+                        ["condition", condition],
+                        _with_units(["constraint", "hole_size", *part[2:]]),
+                    ]
+                )
+            continue
+        if kind == "delay" and has_length:
+            continue
+        kept.append(_with_units(part) if kind in KICAD_CONSTRAINTS else part)
+    return [kept, *split]
 
 
 def _kicad_form(content: str) -> str:
-    """``content`` in KiCad's form: the legacy wrapper rewritten, a version ensured."""
+    """``content`` in KiCad's form.
+
+    The legacy wrapper is unwrapped, a version is ensured, and rules that earlier
+    versions of this server wrote are repaired (see ``_repair_rule``). Only the rules
+    that change are rewritten; comments and everything else stay as written.
+    """
     if not content.strip():
         return "(version 1)\n"
-    forms = _parse_forms(content)
+    found = _top_level(content)
+    forms = [form for _, _, form in found]
     if _is_legacy_wrapper(forms):
-        # Only the wrapper is rewritten; comments around it stay where they were.
-        (start, end), *_ = _top_level_spans(content)
-        return (
+        start, end, _ = found[0]
+        content = (
             content[:start] + dump_dru(parse_dru(content[start:end])) + content[end:].lstrip("\n")
         )
-    parse_dru(content)  # refuse anything KiCad would not read
+        found = _top_level(content)
+        forms = [form for _, _, form in found]
+    parse_dru(content)  # refuse anything KiCad would not read at the top level
     if not any(isinstance(form, list) and form[:1] == ["version"] for form in forms):
-        return "(version 1)\n" + content
+        content = "(version 1)\n" + content
+        found = _top_level(content)
+    names = {rule_name(f) for _, _, f in found if isinstance(f, list) and f[:1] == ["rule"]}
+    for start, end, form in reversed(found):
+        if not (isinstance(form, list) and form[:1] == ["rule"]):
+            continue
+        repaired = _repair_rule(form, names)
+        if repaired != [form]:
+            text = "\n".join(dump_rule(rule) for rule in repaired)
+            content = content[:start] + text + content[end:]
     return content
 
 
 def _rule_span(content: str, name: str) -> tuple[int, int] | None:
-    for start, end in _top_level_spans(content):
-        form = _parse_forms(content[start:end])[0]
+    for start, end, form in _top_level(content):
         if isinstance(form, list) and form[:1] == ["rule"] and rule_name(form) == name:
             return start, end
     return None
 
 
-def set_rule_text(content: str, name: str, rule_text: str) -> str:
+def _after_version(content: str) -> int:
+    """Where a rule goes to come before every other rule: after the version line."""
+    for _, end, form in _top_level(content):
+        if isinstance(form, list) and form[:1] == ["version"]:
+            newline = content.find("\n", end)
+            return len(content) if newline < 0 else newline + 1
+    return 0
+
+
+def set_rule_text(content: str, name: str, rule_text: str, *, first: bool = False) -> str:
     """``content`` with rule ``name`` replaced by ``rule_text``, or ``rule_text`` added.
 
-    The rest of the file is kept as written. A legacy ``(rules ...)`` file is first
-    rewritten in KiCad's form, and a missing ``(version 1)`` is added.
+    The rest of the file is kept as written. A legacy file is first put in KiCad's
+    form (see ``_kicad_form``). KiCad lets a later rule override an earlier one, so a
+    general default (a board minimum) is placed ``first``, ahead of every other rule,
+    and the more specific rules after it win; an existing copy is moved there.
     """
     content = _kicad_form(content)
+    text = rule_text.strip()
+    if first:
+        content, _ = remove_rule_text(content, name)
+        at = _after_version(content)
+        return content[:at] + text + "\n" + content[at:]
     span = _rule_span(content, name)
     if span is not None:
-        return content[: span[0]] + rule_text.strip() + content[span[1] :]
-    return content.rstrip() + "\n" + rule_text.strip() + "\n"
+        return content[: span[0]] + text + content[span[1] :]
+    return content.rstrip() + "\n" + text + "\n"
 
 
 def remove_rule_text(content: str, name: str) -> tuple[str, bool]:
@@ -305,9 +413,13 @@ def remove_rule_text(content: str, name: str) -> tuple[str, bool]:
 def rule_texts(text: str) -> list[tuple[str, str]]:
     """(name, text) of each ``(rule ...)`` form in ``text``, in order."""
     found: list[tuple[str, str]] = []
-    for start, end in _top_level_spans(text):
-        form = _parse_forms(text[start:end])[0]
+    for start, end, form in _top_level(text):
         if not isinstance(form, list) or form[:1] != ["rule"]:
             raise ValueError("Expected only (rule ...) forms.")
         found.append((rule_name(form), text[start:end]))
     return found
+
+
+def check_dru_text(content: str) -> None:
+    """Raise ``ValueError`` if ``content`` is not a rules file this module can read."""
+    _top_level(content)
