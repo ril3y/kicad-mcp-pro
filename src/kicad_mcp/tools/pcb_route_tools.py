@@ -605,6 +605,7 @@ def register(mcp: FastMCP) -> None:
         length_mm: float = 0.8,
         skip_nets: list[str] | None = None,
         cell_mm: float = 0.05,
+        vias: bool = False,
     ) -> str:
         """Give each signal pin of fine-pitch parts a short straight stub out of its pin row.
 
@@ -620,6 +621,12 @@ def register(mcp: FastMCP) -> None:
             length_mm: Stub length beyond the pad.
             skip_nets: Nets to leave alone (plane nets already fanned out, for example).
             cell_mm: Grid pitch of the map the stubs are checked on.
+            vias: End each stub in a through via of the net's via size, so the pin can
+                be reached from the other side whatever is routed later. The vias are
+                staggered in two rows (every second pin of a side one via pitch further
+                out) so neighbours keep their clearance; a via blocked there is tried
+                further out, up to one more via pitch. A pin with no room for a via
+                gets the plain stub and is named in the answer.
         """
         hint = _PERSISTENCE_HINT
         from ..ipc.route import clearance_map
@@ -642,8 +649,28 @@ def register(mcp: FastMCP) -> None:
             (nm_to_mm(track.end.x), nm_to_mm(track.end.y), str(track.net.name))
             for track in cast(Iterable[Any], board.get_tracks())
         ]
-        made = skipped = 0
+        made = skipped = with_via = 0
         blocked: list[str] = []
+        no_via: list[str] = []
+        # Which of the two via rows a pin gets: every second pin along its side.
+        side_members: dict[tuple[str, int, int], list[tuple[float, str]]] = {}
+        for pad, reference in _iter_board_pads_with_refs() if vias else []:
+            if reference not in centres:
+                continue
+            px = nm_to_mm(_coord_nm(pad.position, "x"))
+            py = nm_to_mm(_coord_nm(pad.position, "y"))
+            dx, dy = px - centres[reference][0], py - centres[reference][1]
+            if abs(dx) >= abs(dy):
+                key, along = (reference, 1 if dx > 0 else -1, 0), py
+            else:
+                key, along = (reference, 0, 1 if dy > 0 else -1), px
+            side_members.setdefault(key, []).append((along, str(pad.number)))
+        far_row = {
+            (key[0], number)
+            for key, members in side_members.items()
+            for index, (_, number) in enumerate(sorted(members))
+            if index % 2
+        }
         for pad, reference in _iter_board_pads_with_refs():
             if reference not in wanted:
                 continue
@@ -670,37 +697,77 @@ def register(mcp: FastMCP) -> None:
                 ux, uy, half = (1.0 if dx > 0 else -1.0), 0.0, max(sx, sy) / 2
             else:
                 ux, uy, half = 0.0, (1.0 if dy > 0 else -1.0), max(sx, sy) / 2
-            grid = clearance_map(net_name, ["F_Cu"], cell_mm=cell_mm, include_vias=False)
+            # Asked for again for each pin: it then knows the stubs and vias just added.
+            grid = clearance_map(net_name, ["F_Cu"], cell_mm=cell_mm, include_vias=vias)
             cell = grid["cell"]
             origin_x, origin_y = grid["origin"]
             layer = grid["blocked"]["F_Cu"]
+            columns, rows = grid["columns"], grid["rows"]
+            via_diameter = float(grid.get("via_diameter", 0) or 0)
+            via_pitch = via_diameter + 0.2
+            stub_limit = half + length_mm
+            via_target = stub_limit + (via_pitch if (reference, str(pad.number)) in far_row else 0)
+            use_via = vias and via_diameter > 0 and grid.get("via_drill", 0) > 0
+            limit = via_target + via_pitch if use_via else stub_limit
+
+            def cell_index(distance: float) -> int | None:
+                x, y = px + ux * distance, py + uy * distance  # noqa: B023 - this pin's
+                column = int(round((x - origin_x) / cell))  # noqa: B023
+                row = int(round((y - origin_y) / cell))  # noqa: B023
+                if not (0 <= column < columns and 0 <= row < rows):  # noqa: B023
+                    return None
+                return int(row * columns + column)  # noqa: B023
+
             reach = 0.0
-            step = cell
+            via_at = 0.0
             distance = half
-            while distance <= half + length_mm + 1e-9:
-                x, y = px + ux * distance, py + uy * distance
-                column = int(round((x - origin_x) / cell))
-                row = int(round((y - origin_y) / cell))
-                inside = 0 <= column < grid["columns"] and 0 <= row < grid["rows"]
-                if not inside or layer[row * grid["columns"] + column]:
+            while distance <= limit + 1e-9:
+                index = cell_index(distance)
+                if index is None or layer[index]:
                     break
                 reach = distance
-                distance += step
+                if use_via and distance >= via_target - 1e-9 and not grid["via_blocked"][index]:
+                    via_at = distance
+                    break
+                distance += cell
+            if not via_at:
+                reach = min(reach, stub_limit)
             if reach < half + 0.25:
                 blocked.append(f"{reference}.{pad.number}")
                 continue
+            net = _find_net(net_name)
+            end = Vector2.from_xy_mm(px + ux * reach, py + uy * reach)
             track = Track()
             track.start = Vector2.from_xy_mm(px, py)
-            track.end = Vector2.from_xy_mm(px + ux * reach, py + uy * reach)
+            track.end = end
             track.layer = BoardLayer.BL_F_Cu
-            track.width = mm_to_nm(min(grid["track_width"], 0.2))
-            track.net = _find_net(net_name)
+            # Never 0: KiCad may have no width for the net.
+            track.width = mm_to_nm(
+                min(grid["track_width"], 0.2) if grid["track_width"] > 0 else 0.2
+            )
+            track.net = net
+            items: list[Any] = [track]
+            if via_at:
+                via = Via()
+                via.position = end
+                via.diameter = mm_to_nm(via_diameter)
+                via.drill_diameter = mm_to_nm(grid["via_drill"])
+                via.type = ViaType.VT_THROUGH
+                via.net = net
+                items.append(via)
+                with_via += 1
+            elif vias:
+                no_via.append(f"{reference}.{pad.number}")
             with board_transaction() as live:
-                live.create_items([track])
+                live.create_items(items)
             made += 1
         lines = [
             f"Escaped {made} pin(s); left {skipped} alone (connected, skipped nets, exposed pads)."
         ]
+        if vias:
+            lines.append(f"{with_via} stub(s) end in a via.")
+        if no_via:
+            lines.append(f"No room for a via (plain stub only): {', '.join(no_via)}.")
         if blocked:
             lines.append(f"No room straight out for: {', '.join(blocked)}.")
         lines.append(hint)
