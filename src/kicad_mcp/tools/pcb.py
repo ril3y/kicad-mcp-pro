@@ -536,8 +536,9 @@ def _find_footprint_by_reference(reference: str) -> _FootprintLike | None:
 
 
 def _format_selection_id(item: object) -> str:
-    item_id = getattr(getattr(item, "id", None), "value", "")
-    return str(item_id)[:8] + ("..." if item_id else "")
+    """The item's whole UUID: pcb_delete_items and the other tools that take an id
+    need all of it."""
+    return str(getattr(getattr(item, "id", None), "value", "") or "")
 
 
 def _validate_board_text(content: str) -> None:

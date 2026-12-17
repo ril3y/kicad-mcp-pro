@@ -261,6 +261,108 @@ def register(mcp: FastMCP) -> None:
         return f"Deleted {summary}. {hint}"
 
     @mcp.tool()
+    def pcb_delete_net_copper(
+        nets: list[str],
+        x1_mm: float | None = None,
+        y1_mm: float | None = None,
+        x2_mm: float | None = None,
+        y2_mm: float | None = None,
+        tracks: bool = True,
+        vias: bool = True,
+        dry_run: bool = False,
+    ) -> str:
+        """Delete the tracks and vias of the named nets, to route them again.
+
+        Footprints, pads and zones are kept. Nothing is saved until pcb_save().
+
+        Args:
+            nets: Net names as pcb_get_nets gives them; "*" and "?" match as in file
+                names, e.g. "/LED Driver/SW*".
+            x1_mm, y1_mm, x2_mm, y2_mm: Give all four to delete only what lies wholly
+                inside that rectangle; a track that crosses its edge is kept.
+            tracks: Delete tracks (arcs included).
+            vias: Delete vias.
+            dry_run: Report what would be deleted and delete nothing.
+        """
+        from fnmatch import fnmatchcase
+
+        hint = _PERSISTENCE_HINT
+        patterns = list(dict.fromkeys(name.strip() for name in nets if name.strip()))
+        if not patterns:
+            return "No net names were supplied."
+        corners = (x1_mm, y1_mm, x2_mm, y2_mm)
+        if any(value is None for value in corners) and any(value is not None for value in corners):
+            return "Give all four of x1_mm, y1_mm, x2_mm, y2_mm for a rectangle, or none of them."
+        box: tuple[float, float, float, float] | None = None
+        if x1_mm is not None and y1_mm is not None and x2_mm is not None and y2_mm is not None:
+            box = (min(x1_mm, x2_mm), min(y1_mm, y2_mm), max(x1_mm, x2_mm), max(y1_mm, y2_mm))
+
+        def pattern_of(net_name: str) -> str | None:
+            folded = net_name.casefold()
+            for pattern in patterns:
+                if pattern.casefold() == folded or fnmatchcase(folded, pattern.casefold()):
+                    return pattern
+            return None
+
+        def via_inside(via: Any) -> bool:  # noqa: ANN401 - kipy Via
+            if box is None:
+                return True
+            x, y = nm_to_mm(via.position.x), nm_to_mm(via.position.y)
+            return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+        board = get_board()
+        doomed: list[Any] = []
+        counts: dict[str, list[int]] = {}
+        matched: set[str] = set()
+        kept_outside = 0
+        for kind, wanted, items in (
+            (0, tracks, board.get_tracks()),
+            (1, vias, board.get_vias()),
+        ):
+            for item in cast(Iterable[Any], items) if wanted else []:
+                net_name = str(getattr(getattr(item, "net", None), "name", "") or "")
+                pattern = pattern_of(net_name) if net_name else None
+                if pattern is None:
+                    continue
+                matched.add(pattern)
+                inside = (
+                    (box is None or _track_within_mm(item, *box)) if kind == 0 else via_inside(item)
+                )
+                if not inside:
+                    kept_outside += 1
+                    continue
+                doomed.append(item.id)
+                counts.setdefault(net_name, [0, 0])[kind] += 1
+
+        missing = [pattern for pattern in patterns if pattern not in matched]
+        lines: list[str] = []
+        if doomed:
+            if not dry_run:
+                with board_transaction() as live:
+                    live.remove_items_by_id(doomed)
+            total_tracks = sum(count[0] for count in counts.values())
+            total_vias = sum(count[1] for count in counts.values())
+            verb = "Would delete" if dry_run else "Deleted"
+            lines.append(
+                f"{verb} {total_tracks} track(s) and {total_vias} via(s) of {len(counts)} net(s):"
+            )
+            lines.extend(
+                f"- {name}: {count[0]} track(s), {count[1]} via(s)"
+                for name, count in sorted(counts.items())
+            )
+        else:
+            lines.append("Nothing to delete: no track or via of those nets matches.")
+        if kept_outside:
+            lines.append(
+                f"Kept {kept_outside} piece(s) of those nets not wholly inside the rectangle."
+            )
+        if missing:
+            lines.append(f"No tracks or vias found for: {', '.join(missing)}.")
+        if doomed and not dry_run:
+            lines.append(hint)
+        return "\n".join(lines)
+
+    @mcp.tool()
     @requires_kicad_running
     def pcb_set_footprint_layer(reference: str, layer: str) -> str:
         """Set the footprint copper side."""

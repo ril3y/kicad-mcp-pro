@@ -238,7 +238,10 @@ def register(mcp: FastMCP) -> None:
         filter_layer: str = "",
         filter_net: str = "",
     ) -> str:
-        """List board tracks."""
+        """List board tracks with their UUIDs (for pcb_delete_items).
+
+        To delete all the tracks of a net, use pcb_delete_net_copper.
+        """
         all_tracks = [
             track
             for track in cast(Iterable[Track], get_board().get_tracks())
@@ -269,10 +272,20 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @requires_kicad_running
-    def pcb_get_vias() -> str:
-        """List board vias."""
-        vias, total = _limit(cast(Iterable[Via], get_board().get_vias()))
+    def pcb_get_vias(filter_net: str = "") -> str:
+        """List board vias with their UUIDs (for pcb_delete_items).
+
+        Args:
+            filter_net: Only the vias of this net (the name as pcb_get_nets gives it).
+        """
+        vias, total = _limit(
+            via
+            for via in cast(Iterable[Via], get_board().get_vias())
+            if not filter_net or (via.net.name or "").casefold() == filter_net.casefold()
+        )
         if not vias:
+            if filter_net:
+                return f"No vias of net '{filter_net}' are present on the active board."
             return "No vias are present on the active board."
 
         lines = [f"Vias ({total} total):"]
@@ -283,7 +296,8 @@ def register(mcp: FastMCP) -> None:
                 f"{nm_to_mm(_coord_nm(via.position, 'y')):.2f}) mm "
                 f"diameter={nm_to_mm(via.diameter):.3f} mm "
                 f"drill={nm_to_mm(via.drill_diameter):.3f} mm "
-                f"net={via.net.name or '(none)'} type={ViaType.Name(via.type)}"
+                f"net={via.net.name or '(none)'} type={ViaType.Name(via.type)} "
+                f"id={_format_selection_id(via)}"
             )
         return "\n".join(lines)
 

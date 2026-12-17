@@ -29,6 +29,9 @@ from ..utils.units import _coord_nm, mm_to_nm, nm_to_mm
 from .pcb import _find_net, _iter_board_pads_with_refs, _track_distance_mm, _track_points_mm
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
+# Used when KiCad has no track width for a net: KiCad's own default for a net class.
+_FALLBACK_TRACK_WIDTH_MM = 0.2
+
 
 def register(mcp: FastMCP) -> None:
     """Register the PCB routing tools."""
@@ -108,6 +111,11 @@ def register(mcp: FastMCP) -> None:
             lines.append(
                 f"  {track['layer']} {track['width']:.2f} mm: "
                 f"({track['x1']:.3f}, {track['y1']:.3f}) -> ({track['x2']:.3f}, {track['y2']:.3f})"
+            )
+        if any(track["width"] <= 0 for track in done["tracks"]):
+            lines.append(
+                "WARNING: KiCad has no track width for this net, so these pieces are 0 mm "
+                "wide. Delete them (pcb_delete_net_copper) and route again with width_mm."
             )
         if len(done["tracks"]) > 12:
             lines.append(f"  ... and {len(done['tracks']) - 12} more")
@@ -248,6 +256,26 @@ def register(mcp: FastMCP) -> None:
                 width_mm=width_mm,
                 cell_mm=cell_mm,
             )
+            if width_mm == 0 and "width" in plan and plan["width"] <= 0:
+                # KiCad has no track width for this net (a net class without one):
+                # left at 0 the router draws 0 mm tracks. Plan and draw at a real width.
+                width_mm = _FALLBACK_TRACK_WIDTH_MM
+                outcome["width_note"] = (
+                    f"KiCad gives {net} no track width; drawn at {width_mm} mm. "
+                    "Pass width_mm or set the net class's track width to choose another."
+                )
+                plan = plan_connection(
+                    net,
+                    first,
+                    last,
+                    layer_costs=layer_costs,
+                    via_cost_mm=via_cost_mm,
+                    avoid=avoid,
+                    rip_up=rip_up,
+                    kept_copper=kept,
+                    width_mm=width_mm,
+                    cell_mm=cell_mm,
+                )
             if not plan["ok"] and width_mm == 0 and min_width == 0 and plan.get("width", 0) > 0.21:
                 # A wide net often cannot leave a fine-pitch pad; plan it at 0.2 mm.
                 width_mm = 0.2
@@ -279,7 +307,8 @@ def register(mcp: FastMCP) -> None:
                         first[2],
                         waypoints=plan["waypoints"],
                         shove=shove,
-                        width_mm=width_mm,
+                        # The width that was planned, stated: never the router's own 0.
+                        width_mm=width_mm or float(plan.get("width", 0) or 0),
                     )
                 except Exception as exc:  # noqa: BLE001 - try the next way
                     last_error = str(exc)
@@ -755,7 +784,7 @@ def register(mcp: FastMCP) -> None:
         return (
             f"Routed {net_name}: {result['tracks']} track piece(s), {result['vias']} via(s), "
             f"about {result['length_mm']} mm{', with shove' if result['shove'] else ''}."
-            f"{ripped} {hint}"
+            f"{ripped}{' ' + result['width_note'] if result.get('width_note') else ''} {hint}"
         )
 
     @mcp.tool()
@@ -866,6 +895,8 @@ def register(mcp: FastMCP) -> None:
                     note = f"{result['vias']} via(s), about {result['length_mm']} mm"
                     if result["ripped"]:
                         note += f", ripped up pieces of {', '.join(result['ripped'])}"
+                    if result.get("width_note"):
+                        note += f"; {result['width_note']}"
                     lines.append(f"  pass {round_number}: routed {net_name} ({note})")
                 else:
                     still.append(f"  {net_name}: {result['reason']} [{label}]")

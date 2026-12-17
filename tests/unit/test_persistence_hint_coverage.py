@@ -64,6 +64,7 @@ _IPC_MUTATING_TOOLS = [
     "pcb_set_net_classes",
     "pcb_delete_footprints",
     "pcb_delete_block_copper",
+    "pcb_delete_net_copper",
     "pcb_set_footprint_layer",
     "pcb_set_footprint_attributes",
     "pcb_add_zone",
