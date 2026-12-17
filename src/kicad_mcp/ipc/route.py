@@ -264,7 +264,18 @@ def clearance_map(
         request.track_width.value_nm = _nm(width_mm)
     request.include_vias = include_vias
     request.ignore_tracks = ignore_tracks
-    response = client.send(request, response_cls)
+    # KiCad refuses a grid of more than four million cells (a 100 x 100 mm board at
+    # 0.05 mm). Double the cell until it fits; the answer's ``cell`` is the one used.
+    for _ in range(4):
+        try:
+            response = client.send(request, response_cls)
+            break
+        except Exception as exc:  # noqa: BLE001 - only the too-large refusal is retried
+            if "four million cells" not in str(exc):
+                raise
+            request.cell.value_nm *= 2
+    else:
+        response = client.send(request, response_cls)
     return {
         "origin": (response.origin.x_nm / 1e6, response.origin.y_nm / 1e6),
         "cell": response.cell.value_nm / 1e6,
