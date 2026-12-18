@@ -417,3 +417,50 @@ async def test_doubtful_answers_count_as_no_answer(live: Any, damage: str) -> No
     assert "refused" not in result
     assert "KiCad gave no answer, but the board shows the change" in result
     assert "KiCad said:" in result
+
+
+@pytest.mark.anyio
+async def test_fields_already_as_asked_are_not_sent(live: Any) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20), _footprint("C1", 30, 40))
+    server = live(board)
+
+    nothing = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "hidden": False}
+    )
+    assert nothing.startswith("Nothing to change.")
+    assert "Already as asked (not sent):\n- R9 Reference" in nothing
+    assert board.updates == 0 and "pcb_save()" not in nothing
+
+    mixed = await call_tool_text(
+        server,
+        "pcb_set_field_position",
+        {
+            "moves": [
+                {"reference": "R9", "x_mm": 10, "y_mm": 19},  # where it already is
+                {"reference": "C1", "x_mm": 1, "y_mm": 2},
+            ]
+        },
+    )
+    assert "Updated 1 field(s) on 1 footprint(s)" in mixed
+    assert "Already as asked (not sent):\n- R9 Reference" in mixed
+    assert board.updates == 1
+
+
+@pytest.mark.anyio
+async def test_a_damaged_echoed_item_is_no_answer(live: Any) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20))
+    real_send = board._send
+
+    def damaged(command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        response = real_send(command, response_cls)
+        response.updated_items[0].item.value = b"\x80"
+        return response
+
+    board.client.send = damaged
+    server = live(board)
+
+    result = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "x_mm": 3, "y_mm": 4}
+    )
+    assert "KiCad gave no answer, but the board shows the change" in result
+    assert "an answer names no item that was sent" in result

@@ -559,6 +559,7 @@ def register(mcp: FastMCP) -> None:
         touched: dict[str, Any] = {}
         # (reference, field name) -> what was asked of it, to check against the read-back
         asked: dict[tuple[str, str], dict[str, Any]] = {}
+        already: dict[tuple[str, str], str] = {}  # fields that already had every value
         for number, entry in enumerate(entries, start=1):
             where = f"moves[{number}]" if moves is not None else "the request"
             try:
@@ -592,7 +593,7 @@ def register(mcp: FastMCP) -> None:
                 continue
             target = matches[0]
             key = (ref, _field_name(target))
-            if key in asked:
+            if key in asked or key in already:
                 problems.append(f"{where}: {ref} {key[1]} is named twice")
                 continue
             # The field as it was, to tell "KiCad ignored it" from "KiCad changed it
@@ -631,15 +632,21 @@ def register(mcp: FastMCP) -> None:
             except (TypeError, ValueError, OverflowError) as exc:
                 problems.append(f"{where}: {exc}")
                 continue
-            touched[ref] = footprint
             asked_now = {k: v for k, v in want.items() if k in _LABELS}
             want["before"] = _as_before(original, asked_now)
             want["noop"] = {
                 key for key in asked_now if not _differences(original, {key: asked_now[key]})
             }
+            if want["noop"] == set(asked_now):
+                already[key] = f"- {ref} {_describe_field(original)}"
+                continue
+            touched[ref] = footprint
             asked[key] = want
         if problems:
             return "Nothing was changed. " + "; ".join(problems) + "."
+        already_lines = ["Already as asked (not sent):", *already.values()] if already else []
+        if not touched:
+            return "\n".join(["Nothing to change.", *already_lines])
         order = list(touched)
         states, said = update_items_confirmed([touched[ref] for ref in order], board_transaction)
         state = dict(zip(order, states, strict=True))
@@ -718,6 +725,7 @@ def register(mcp: FastMCP) -> None:
         else:
             lines = [f"Fully updated {len(done)} of {total} field(s)."]
         lines.extend(done)
+        lines.extend(already_lines)
         if partly:
             lines.append("Changed, but not entirely as asked (look before saving or retrying):")
             lines.extend(partly)

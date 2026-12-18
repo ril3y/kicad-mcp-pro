@@ -669,6 +669,7 @@ def update_items_confirmed(
     item back with a status, and kipy's update_items drops that status, so its
     returned list cannot tell a refusal from a success.
     """
+    from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
     from kipy.proto.common.commands.editor_commands_pb2 import (
         ItemStatusCode,
         UpdateItems,
@@ -700,7 +701,11 @@ def update_items_confirmed(
     answers: dict[int, list[Any]] = {}
     for result in results:
         echoed = type(items[0].proto)()
-        index = position.get(echoed.id.value) if result.item.Unpack(echoed) else None
+        try:
+            unpacked = result.item.Unpack(echoed)
+        except DecodeError:
+            unpacked = False
+        index = position.get(echoed.id.value) if unpacked else None
         if index is None:
             problems.append("an answer names no item that was sent")
             continue
