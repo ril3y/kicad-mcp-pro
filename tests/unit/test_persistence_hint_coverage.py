@@ -41,6 +41,8 @@ _IPC_MUTATING_TOOLS = [
     "pcb_set_fab_rules",
     "pcb_tidy_text",
     "pcb_set_field_position",
+    # pcb_place_reference_labels applies through pcb_set_field_position, whose answer
+    # (returned whole) carries the hint.
     "pcb_refill_zones",
     "pcb_add_track",
     "pcb_add_tracks_bulk",
