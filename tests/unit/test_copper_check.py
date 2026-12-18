@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from kicad_mcp.tools.copper_check import (
     Island,
     Pad,
@@ -13,6 +17,7 @@ from kicad_mcp.tools.copper_check import (
     vias_in_pads,
 )
 from kicad_mcp.utils.arc_geometry import arc_points
+from tests.conftest import call_tool_text
 
 _ALL = frozenset({"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"})
 _ORDER = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
@@ -152,3 +157,76 @@ def test_a_single_point_is_reported_as_such() -> None:
     island = Island("Z", "GND", "In1.Cu", ring, [], 0.2)
     found = tracks_in_islands([_track("t", "SIG", "In1.Cu", (0, 0), (5.2, 0))], [island], [])
     assert len(found) == 1 and "one point only" in found[0].detail
+
+
+# --- the tool, on a fake board ------------------------------------------------
+
+_MM = 1_000_000
+
+
+class _CopperBoard:
+    def __init__(self, vias: list[Any], zones: list[Any]) -> None:
+        self.vias, self.zones = vias, zones
+
+    def get_enabled_layers(self) -> list[int]:
+        from kipy.proto.board import board_types_pb2 as b
+
+        return [b.BL_F_Cu, b.BL_In1_Cu, b.BL_In2_Cu, b.BL_B_Cu, b.BL_F_SilkS]
+
+    def get_vias(self) -> list[Any]:
+        return self.vias
+
+    def get_footprints(self) -> list[Any]:
+        return []
+
+    def get_zones(self) -> list[Any]:
+        return self.zones
+
+    def get_tracks(self) -> list[Any]:
+        return []
+
+
+def _kipy_via(name: str, x: float, start: int, end: int) -> Any:  # noqa: ANN401
+    from kipy.board_types import Via as KipyVia
+    from kipy.geometry import Vector2
+
+    via = KipyVia()
+    via.proto.id.value = name
+    via.position = Vector2.from_xy(int(x * _MM), 0)
+    via.padstack.drill.start_layer, via.padstack.drill.end_layer = start, end
+    via.padstack.drill.diameter = Vector2.from_xy(300_000, 300_000)
+    via.padstack.copper_layers[0].size = Vector2.from_xy(600_000, 600_000)
+    return via
+
+
+@pytest.mark.anyio
+async def test_pcb_check_copper_reports_spans_and_unfilled_zones(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kipy.board_types import Zone
+    from kipy.proto.board import board_types_pb2 as b
+
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb_check_tools
+
+    zone = Zone()
+    zone.proto.name = "IN1_GND"
+    zone.layers = [b.BL_In1_Cu]
+    board = _CopperBoard(
+        [
+            _kipy_via("top", 0.0, b.BL_F_Cu, b.BL_In1_Cu),
+            _kipy_via("bottom", 0.0, b.BL_In2_Cu, b.BL_B_Cu),  # same spot, no shared layer
+            _kipy_via("through", 0.1, b.BL_F_Cu, b.BL_B_Cu),  # meets both
+        ],
+        [zone],
+    )
+    monkeypatch.setattr(pcb_check_tools, "get_board", lambda: board)
+    answer = await call_tool_text(build_server("full"), "pcb_check_copper", {})
+    assert answer.splitlines()[0] == "Stacked vias: 2"
+    assert "stacked via: net (none), F.Cu,In1.Cu, (0.000, 0.000) mm, top" in answer
+    assert "stacked via: net (none), In2.Cu,B.Cu, (0.000, 0.000) mm, bottom" in answer
+    assert "Inner tracks through other nets' pours (candidates): 0" in answer
+    assert "Not fully checked: 1 inner zone(s) are not filled (IN1_GND)" in answer
+    assert answer.endswith("Vias on the board: 3")
+    bad = await call_tool_text(build_server("full"), "pcb_check_copper", {"checks": ["nope"]})
+    assert bad.startswith("Unknown check(s): nope.")
