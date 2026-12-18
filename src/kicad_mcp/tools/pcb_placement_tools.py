@@ -40,6 +40,8 @@ from .pcb import (
     _replace_board_blocks,
     _track_within_mm,
     _transactional_board_write,
+    delete_items_confirmed,
+    net_name_matcher,
 )
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
@@ -274,18 +276,21 @@ def register(mcp: FastMCP) -> None:
         """Delete the tracks and vias of the named nets, to route them again.
 
         Footprints, pads and zones are kept. Nothing is saved until pcb_save().
+        Run it with ``dry_run=True`` first: it lists the nets that would lose copper.
 
         Args:
-            nets: Net names as pcb_get_nets gives them; "*" and "?" match as in file
-                names, e.g. "/LED Driver/SW*".
-            x1_mm, y1_mm, x2_mm, y2_mm: Give all four to delete only what lies wholly
-                inside that rectangle; a track that crosses its edge is kept.
+            nets: Net names exactly as pcb_get_nets gives them (upper and lower case
+                count). Only "*" (any run of characters) and "?" (one character)
+                are wildcards, e.g. "/LED Driver/SW*"; every other character,
+                brackets included, stands for itself. A name that is exactly a net
+                of the board means that net alone, even with a "*" or "?" in it.
+            x1_mm, y1_mm, x2_mm, y2_mm: Give all four to delete only what lies inside
+                that rectangle: a track when its centre line is wholly inside (one
+                that crosses the edge is kept), a via when its centre is inside.
             tracks: Delete tracks (arcs included).
             vias: Delete vias.
             dry_run: Report what would be deleted and delete nothing.
         """
-        from fnmatch import fnmatchcase
-
         hint = _PERSISTENCE_HINT
         patterns = list(dict.fromkeys(name.strip() for name in nets if name.strip()))
         if not patterns:
@@ -296,13 +301,10 @@ def register(mcp: FastMCP) -> None:
         box: tuple[float, float, float, float] | None = None
         if x1_mm is not None and y1_mm is not None and x2_mm is not None and y2_mm is not None:
             box = (min(x1_mm, x2_mm), min(y1_mm, y2_mm), max(x1_mm, x2_mm), max(y1_mm, y2_mm))
-
-        def pattern_of(net_name: str) -> str | None:
-            folded = net_name.casefold()
-            for pattern in patterns:
-                if pattern.casefold() == folded or fnmatchcase(folded, pattern.casefold()):
-                    return pattern
-            return None
+        board = get_board()
+        pattern_of = net_name_matcher(
+            patterns, (str(net.name) for net in cast(Iterable[Any], board.get_nets()))
+        )
 
         def via_inside(via: Any) -> bool:  # noqa: ANN401 - kipy Via
             if box is None:
@@ -310,9 +312,7 @@ def register(mcp: FastMCP) -> None:
             x, y = nm_to_mm(via.position.x), nm_to_mm(via.position.y)
             return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
-        board = get_board()
-        doomed: list[Any] = []
-        counts: dict[str, list[int]] = {}
+        doomed: dict[str, tuple[str, int]] = {}  # id -> (net, 0 track / 1 via)
         matched: set[str] = set()
         kept_outside = 0
         for kind, wanted, items in (
@@ -331,15 +331,31 @@ def register(mcp: FastMCP) -> None:
                 if not inside:
                     kept_outside += 1
                     continue
-                doomed.append(item.id)
+                doomed[str(item.id.value)] = (net_name, kind)
+
+        def tally(ids: Iterable[str]) -> dict[str, list[int]]:
+            counts: dict[str, list[int]] = {}
+            for item_id in ids:
+                net_name, kind = doomed[item_id]
                 counts.setdefault(net_name, [0, 0])[kind] += 1
+            return counts
 
         missing = [pattern for pattern in patterns if pattern not in matched]
         lines: list[str] = []
-        if doomed:
+        changed = False
+        if not doomed:
+            lines.append("Nothing to delete: no track or via of those nets matches.")
+        else:
+            refused: list[str] = []
+            unconfirmed: list[str] = []
+            request = ""
+            done = list(doomed)
             if not dry_run:
-                with board_transaction() as live:
-                    live.remove_items_by_id(doomed)
+                done, refused, unconfirmed, request = delete_items_confirmed(
+                    list(doomed), board_transaction
+                )
+                changed = bool(done or unconfirmed)
+            counts = tally(done)
             total_tracks = sum(count[0] for count in counts.values())
             total_vias = sum(count[1] for count in counts.values())
             verb = "Would delete" if dry_run else "Deleted"
@@ -350,15 +366,22 @@ def register(mcp: FastMCP) -> None:
                 f"- {name}: {count[0]} track(s), {count[1]} via(s)"
                 for name, count in sorted(counts.items())
             )
-        else:
-            lines.append("Nothing to delete: no track or via of those nets matches.")
+            if request:
+                lines.append(f"KiCad answered {request} for the request.")
+            if refused:
+                lines.append(f"Refused by KiCad ({len(refused)}): {', '.join(refused[:20])}.")
+            if unconfirmed:
+                lines.append(
+                    f"Not confirmed either way, check the board ({len(unconfirmed)}): "
+                    f"{', '.join(unconfirmed[:20])}."
+                )
         if kept_outside:
             lines.append(
                 f"Kept {kept_outside} piece(s) of those nets not wholly inside the rectangle."
             )
         if missing:
             lines.append(f"No tracks or vias found for: {', '.join(missing)}.")
-        if doomed and not dry_run:
+        if changed:
             lines.append(hint)
         return "\n".join(lines)
 

@@ -535,6 +535,187 @@ def _find_footprint_by_reference(reference: str) -> _FootprintLike | None:
     return None
 
 
+def net_name_matcher(
+    patterns: list[str], net_names: Iterable[str] = ()
+) -> Callable[[str], str | None]:
+    """A function giving the pattern a net name matches, or None.
+
+    A name is matched exactly as written, upper and lower case included. Only ``*``
+    (any run of characters) and ``?`` (one character) are wildcards; every other
+    character stands for itself, so "D[0]" is that net and not also "D0". A pattern
+    that is itself one of ``net_names`` means that net alone, whatever it contains.
+    """
+    literal = set(patterns) & set(net_names)
+    compiled = [
+        (
+            pattern,
+            re.compile(
+                "".join(
+                    ".*" if char == "*" else "." if char == "?" else re.escape(char)
+                    for char in pattern
+                ),
+                re.DOTALL,
+            ),
+        )
+        for pattern in patterns
+        if pattern not in literal
+    ]
+
+    def match(name: str) -> str | None:
+        if name in literal:
+            return name
+        for pattern, expression in compiled:
+            if expression.fullmatch(name):
+                return pattern
+        return None
+
+    return match
+
+
+def delete_items_confirmed(
+    item_ids: list[str],
+    transaction: Callable[[], Any],
+) -> tuple[list[str], list[str], list[str], str]:
+    """Ask KiCad to delete the items and read its answer for each.
+
+    Returns the ids it confirmed as deleted, the ones it refused (with the reason),
+    the ones it did not answer for, and the request's own status when not OK ("").
+    kipy's remove_items_by_id drops this answer.
+    """
+    from kipy.proto.common.commands.editor_commands_pb2 import (
+        DeleteItems,
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kipy.proto.common.types import KIID
+    from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
+
+    command = DeleteItems()
+    for item_id in item_ids:
+        kiid = KIID()
+        kiid.value = item_id
+        command.item_ids.append(kiid)
+    with transaction() as board:
+        command.header.document.CopyFrom(board.document)
+        response = board.client.send(command, DeleteItemsResponse)
+    status = {result.id.value: result.status for result in response.deleted_items}
+    deleted = [i for i in item_ids if status.get(i) == ItemDeletionStatus.IDS_OK]
+    refused = [
+        f"{i} ({ItemDeletionStatus.Name(status[i])})"
+        for i in item_ids
+        if i in status and status[i] != ItemDeletionStatus.IDS_OK
+    ]
+    unconfirmed = [i for i in item_ids if i not in status]
+    request = (
+        ""
+        if response.status == ItemRequestStatus.IRS_OK
+        else ItemRequestStatus.Name(response.status)
+    )
+    return deleted, refused, unconfirmed, request
+
+
+def create_items_confirmed(
+    items: list[Any],
+    transaction: Callable[[], Any],
+) -> tuple[int, list[str]]:
+    """Ask KiCad to create the items and read its answer for each.
+
+    Returns how many it confirmed and, for the rest, why not (one text per item, or
+    one for the request). kipy's create_items drops these statuses.
+    """
+    from kipy.proto.common.commands.editor_commands_pb2 import (
+        CreateItems,
+        CreateItemsResponse,
+        ItemStatusCode,
+    )
+    from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
+    from kipy.util.proto import pack_any
+
+    command = CreateItems()
+    command.items.extend(pack_any(item.proto) for item in items)
+    with transaction() as board:
+        command.header.document.CopyFrom(board.document)
+        response = board.client.send(command, CreateItemsResponse)
+    problems: list[str] = []
+    if response.status != ItemRequestStatus.IRS_OK:
+        problems.append(f"request {ItemRequestStatus.Name(response.status)}")
+    confirmed = 0
+    for result in response.created_items:
+        if result.status.code == ItemStatusCode.ISC_OK:
+            confirmed += 1
+        else:
+            reason = result.status.error_message or ItemStatusCode.Name(result.status.code)
+            problems.append(reason)
+    if confirmed + len(problems) < len(items) and response.status == ItemRequestStatus.IRS_OK:
+        problems.append(f"{len(items) - confirmed - len(problems)} item(s) not answered for")
+    return confirmed, problems
+
+
+def stub_reach(
+    grid: dict[str, Any],
+    layer_name: str,
+    pad_nm: tuple[int, int],
+    unit: tuple[int, int],
+    stub_limit_nm: int,
+    via_target_nm: int = 0,
+    via_limit_nm: int = 0,
+) -> tuple[int, bool]:
+    """How far a straight stub may run out of a pad, on a clearance map's own samples.
+
+    ``unit`` is the direction, (+-1, 0) or (0, +-1). Returns the distance from the pad
+    centre (nm) of the furthest usable sample, and whether a via fits there. The
+    distance is always that of a sampled point, so what is drawn is what was tested.
+    Every sample from the pad centre outward is tested, not only those past the pad.
+    When the map is not lined up with the pad (a whole-board map), the two grid
+    lines either side of the stub's line must both be clear.
+
+    A via is looked for from ``via_target_nm`` to ``via_limit_nm`` (0 = no via);
+    without one the stub stops at ``stub_limit_nm``.
+    """
+    cell = int(grid["cell_nm"])
+    origin_x, origin_y = grid["origin_nm"]
+    columns, rows = int(grid["columns"]), int(grid["rows"])
+    blocked = grid["blocked"][layer_name]
+    via_blocked = grid.get("via_blocked") or b""
+    along_x = unit[0] != 0
+    sign = unit[0] if along_x else unit[1]
+    centre = (pad_nm[0] - origin_x) if along_x else (pad_nm[1] - origin_y)
+    lateral = (pad_nm[1] - origin_y) if along_x else (pad_nm[0] - origin_x)
+    count_along, count_lateral = (columns, rows) if along_x else (rows, columns)
+    low = lateral // cell
+    laterals = [low] if lateral % cell == 0 else [low, low + 1]
+    if any(not 0 <= index < count_lateral for index in laterals):
+        return 0, False
+
+    def cells(step: int) -> list[int]:
+        return [
+            (index * columns + step) if along_x else (step * columns + index) for index in laterals
+        ]
+
+    # The sample at the pad centre, or the first one behind it.
+    step = centre // cell if sign > 0 else -((-centre) // cell)
+    plain = 0
+    limit = max(stub_limit_nm, via_limit_nm)
+    while 0 <= step < count_along:
+        distance = sign * (step * cell - centre)
+        if distance > limit:
+            break
+        here = cells(step)
+        if any(blocked[index] for index in here):
+            break
+        if 0 <= distance <= stub_limit_nm:
+            plain = distance
+        if (
+            via_limit_nm
+            and distance >= via_target_nm
+            and len(via_blocked) > max(here)
+            and not any(via_blocked[index] for index in here)
+        ):
+            return distance, True
+        step += sign
+    return plain, False
+
+
 def _format_selection_id(item: object) -> str:
     """The item's whole UUID: pcb_delete_items and the other tools that take an id
     need all of it."""

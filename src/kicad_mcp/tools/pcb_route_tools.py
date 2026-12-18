@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 from collections.abc import Callable, Iterable
@@ -26,14 +27,21 @@ from ..connection import (
 )
 from ..utils.layers import CANONICAL_LAYER_NAMES, resolve_layer
 from ..utils.units import _coord_nm, mm_to_nm, nm_to_mm
-from .pcb import _find_net, _iter_board_pads_with_refs, _track_distance_mm, _track_points_mm
+from .pcb import (
+    _find_net,
+    _iter_board_pads_with_refs,
+    _track_distance_mm,
+    _track_points_mm,
+    create_items_confirmed,
+    stub_reach,
+)
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
 # Used when KiCad has no track width for a net: KiCad's own default for a net class.
 _FALLBACK_TRACK_WIDTH_MM = 0.2
 
-# Grid pitch of the small clearance map asked for around one pin.
-_PIN_MAP_CELL_MM = 0.025
+# Grid pitch (nm) of the small clearance map asked for around one pin.
+_PIN_MAP_CELL_NM = 25_000
 
 
 def register(mcp: FastMCP) -> None:
@@ -310,8 +318,11 @@ def register(mcp: FastMCP) -> None:
                         first[2],
                         waypoints=plan["waypoints"],
                         shove=shove,
-                        # The width that was planned, stated: never the router's own 0.
-                        width_mm=width_mm or float(plan.get("width", 0) or 0),
+                        # A width is stated only when the caller, a rule or the 0 mm
+                        # fallback above chose one. Otherwise KiCad's router takes the
+                        # net's own from the start pad; the map's figure is not put
+                        # in its place (an older KiCad reports the editor's width).
+                        width_mm=width_mm,
                     )
                 except Exception as exc:  # noqa: BLE001 - try the next way
                     last_error = str(exc)
@@ -617,7 +628,9 @@ def register(mcp: FastMCP) -> None:
         straight away from the part's centre, as far as KiCad's clearance map for
         that pin's net allows (up to ``length_mm`` beyond the pad's outer edge);
         pins already reached by a track, pins of skipped nets and unconnected pins
-        are left alone. Nothing is saved until pcb_save().
+        are left alone. A stub is as wide as its net's tracks but no wider than the
+        pad, and is drawn on the pad's own side of the board. Nothing is saved until
+        pcb_save().
 
         Args:
             references: Parts to escape, e.g. ["U2", "U5"].
@@ -656,8 +669,13 @@ def register(mcp: FastMCP) -> None:
         ]
         made = skipped = with_via = 0
         fine_maps = True
+        margin_mm = 3.0
+        widths: dict[str, float] = {}  # the stub width settled for a net
         blocked: list[str] = []
         no_via: list[str] = []
+        unsupported: list[str] = []
+        unconfirmed: list[str] = []
+        failure = ""
         # Which of the two via rows a pin gets: every second pin along its side.
         side_members: dict[tuple[str, int, int], list[tuple[float, str]]] = {}
         for pad, reference in _iter_board_pads_with_refs() if vias else []:
@@ -684,8 +702,8 @@ def register(mcp: FastMCP) -> None:
             if not net_name or net_name in skip or net_name.startswith("unconnected-"):
                 skipped += 1
                 continue
-            px = nm_to_mm(_coord_nm(pad.position, "x"))
-            py = nm_to_mm(_coord_nm(pad.position, "y"))
+            pad_nm = (_coord_nm(pad.position, "x"), _coord_nm(pad.position, "y"))
+            px, py = nm_to_mm(pad_nm[0]), nm_to_mm(pad_nm[1])
             cx, cy = centres[reference]
             dx, dy = px - cx, py - cy
             if abs(dx) < 0.6 and abs(dy) < 0.6:
@@ -696,110 +714,155 @@ def register(mcp: FastMCP) -> None:
             ):
                 skipped += 1
                 continue
-            size = pad.padstack.copper_layers[0].size if pad.padstack.copper_layers else None
+            name = f"{reference}.{pad.number}"
+            # The stub goes on the pad's own copper side.
+            padstack = cast(Any, pad).padstack
+            pad_layers = set(getattr(padstack, "layers", None) or [])
+            if not pad_layers or BoardLayer.BL_F_Cu in pad_layers:
+                layer_name, layer_id = "F_Cu", BoardLayer.BL_F_Cu
+            elif BoardLayer.BL_B_Cu in pad_layers:
+                layer_name, layer_id = "B_Cu", BoardLayer.BL_B_Cu
+            else:
+                unsupported.append(name)
+                continue
+            size = padstack.copper_layers[0].size if padstack.copper_layers else None
             sx = nm_to_mm(size.x) if size is not None else 0.3
             sy = nm_to_mm(size.y) if size is not None else 0.3
-            if abs(dx) >= abs(dy):
-                ux, uy, half = (1.0 if dx > 0 else -1.0), 0.0, max(sx, sy) / 2
-            else:
-                ux, uy, half = 0.0, (1.0 if dy > 0 else -1.0), max(sx, sy) / 2
-            # Asked for again for each pin: it then knows the stubs and vias just added.
-            # A small map lined up with the pin tests the stub's own line; the
-            # whole-board map tests points up to half a cell to the side, which
-            # refuses stubs that pass a neighbour's via with little to spare.
-            grid = None
-            if fine_maps:
-                span = round((half + length_mm + 3.0) / _PIN_MAP_CELL_MM) * _PIN_MAP_CELL_MM
-                try:
-                    grid = clearance_map(
-                        net_name,
-                        ["F_Cu"],
-                        cell_mm=_PIN_MAP_CELL_MM,
-                        include_vias=vias,
-                        area=(px - span, py - span, 2 * span, 2 * span),
+            half = max(sx, sy) / 2
+            unit = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dy) else (0, (1 if dy > 0 else -1))
+            far = (reference, str(pad.number)) in far_row
+            try:
+                # Asked for again for each pin: it then knows the stubs and vias just
+                # added. A small map lined up with the pin tests the stub's own line;
+                # the whole-board map tests grid lines up to half a cell to the side.
+                # The map is asked for again when it was not probed at the width the
+                # stub will have, or does not reach as far as a via may go.
+                width_mm = widths.get(net_name, 0.0)
+                for _ in range(4):
+                    grid = None
+                    if fine_maps:
+                        span_nm = _PIN_MAP_CELL_NM * math.ceil(
+                            mm_to_nm(half + length_mm + margin_mm) / _PIN_MAP_CELL_NM
+                        )
+                        try:
+                            grid = clearance_map(
+                                net_name,
+                                [layer_name],
+                                cell_mm=nm_to_mm(_PIN_MAP_CELL_NM),
+                                width_mm=width_mm,
+                                include_vias=vias,
+                                area=(
+                                    nm_to_mm(pad_nm[0] - span_nm),
+                                    nm_to_mm(pad_nm[1] - span_nm),
+                                    nm_to_mm(2 * span_nm),
+                                    nm_to_mm(2 * span_nm),
+                                ),
+                            )
+                        except AreaNotSupportedError:
+                            fine_maps = False
+                    if grid is None:
+                        grid = clearance_map(
+                            net_name,
+                            [layer_name],
+                            cell_mm=cell_mm,
+                            width_mm=width_mm,
+                            include_vias=vias,
+                        )
+                    probed = float(grid["track_width"])
+                    # As wide as the net's tracks, no wider than the pad, never 0
+                    # (KiCad may have no width for the net).
+                    stub_width = min(probed, sx, sy) if probed > 0 else _FALLBACK_TRACK_WIDTH_MM
+                    via_diameter = float(grid.get("via_diameter", 0) or 0)
+                    via_drill = float(grid.get("via_drill", 0) or 0)
+                    use_via = vias and via_diameter > 0 and via_drill > 0
+                    via_pitch = via_diameter + 0.2
+                    stub_limit = half + length_mm
+                    via_target = stub_limit + (via_pitch if far else 0)
+                    via_limit = via_target + via_pitch
+                    reach_needed = via_limit if use_via else stub_limit
+                    wide_enough = (
+                        not fine_maps or reach_needed + 0.1 <= half + length_mm + margin_mm
                     )
-                except AreaNotSupportedError:
-                    fine_maps = False
-            if grid is None:
-                grid = clearance_map(net_name, ["F_Cu"], cell_mm=cell_mm, include_vias=vias)
-            cell = grid["cell"]
-            origin_x, origin_y = grid["origin"]
-            layer = grid["blocked"]["F_Cu"]
-            columns, rows = grid["columns"], grid["rows"]
-            via_diameter = float(grid.get("via_diameter", 0) or 0)
-            via_pitch = via_diameter + 0.2
-            stub_limit = half + length_mm
-            via_target = stub_limit + (via_pitch if (reference, str(pad.number)) in far_row else 0)
-            use_via = vias and via_diameter > 0 and grid.get("via_drill", 0) > 0
-            limit = via_target + via_pitch if use_via else stub_limit
-
-            def cell_index(distance: float) -> int | None:
-                x, y = px + ux * distance, py + uy * distance  # noqa: B023 - this pin's
-                column = int(round((x - origin_x) / cell))  # noqa: B023
-                row = int(round((y - origin_y) / cell))  # noqa: B023
-                if not (0 <= column < columns and 0 <= row < rows):  # noqa: B023
-                    return None
-                return int(row * columns + column)  # noqa: B023
-
-            reach = 0.0
-            via_at = 0.0
-            distance = half
-            while distance <= limit + 1e-9:
-                index = cell_index(distance)
-                if index is None or layer[index]:
-                    break
-                reach = distance
-                if use_via and distance >= via_target - 1e-9 and not grid["via_blocked"][index]:
-                    via_at = distance
-                    break
-                distance += cell
-            if not via_at:
-                reach = min(reach, stub_limit)
-            if reach < half + 0.25:
-                blocked.append(f"{reference}.{pad.number}")
-                continue
-            net = _find_net(net_name)
-            end = Vector2.from_xy_mm(px + ux * reach, py + uy * reach)
-            track = Track()
-            track.start = Vector2.from_xy_mm(px, py)
-            track.end = end
-            track.layer = BoardLayer.BL_F_Cu
-            # Never 0: KiCad may have no width for the net.
-            track.width = mm_to_nm(
-                min(grid["track_width"], 0.2) if grid["track_width"] > 0 else 0.2
-            )
-            track.net = net
-            items: list[Any] = [track]
-            if via_at:
-                via = Via()
-                via.position = end
-                via.diameter = mm_to_nm(via_diameter)
-                via.drill_diameter = mm_to_nm(grid["via_drill"])
-                via.type = ViaType.VT_THROUGH
-                via.net = net
-                items.append(via)
+                    if abs(stub_width - probed) < 1e-7 and wide_enough:
+                        break
+                    width_mm = stub_width
+                    if not wide_enough:
+                        margin_mm = reach_needed - half - length_mm + 0.5
+                else:
+                    raise RuntimeError("KiCad did not map the pin at the stub's width")
+                widths[net_name] = stub_width
+                reach_nm, via_fits = stub_reach(
+                    grid,
+                    layer_name,
+                    pad_nm,
+                    unit,
+                    mm_to_nm(stub_limit),
+                    mm_to_nm(via_target) if use_via else 0,
+                    mm_to_nm(via_limit) if use_via else 0,
+                )
+                if reach_nm < mm_to_nm(half + 0.25):
+                    blocked.append(name)
+                    continue
+                net = _find_net(net_name)
+                # The end is the very point the map tested.
+                end = Vector2.from_xy(
+                    pad_nm[0] + unit[0] * reach_nm, pad_nm[1] + unit[1] * reach_nm
+                )
+                track = Track()
+                track.start = Vector2.from_xy(*pad_nm)
+                track.end = end
+                track.layer = layer_id
+                track.width = mm_to_nm(stub_width)
+                track.net = net
+                items: list[Any] = [track]
+                if via_fits:
+                    via = Via()
+                    via.position = end
+                    via.diameter = mm_to_nm(via_diameter)
+                    via.drill_diameter = mm_to_nm(via_drill)
+                    via.type = ViaType.VT_THROUGH
+                    via.net = net
+                    items.append(via)
+                confirmed, problems = create_items_confirmed(items, board_transaction)
+            except Exception as exc:  # noqa: BLE001 - report what was done so far
+                failure = f"Stopped at {name}: {exc}"
+                break
+            if problems:
+                unconfirmed.append(f"{name} ({'; '.join(problems)})")
+            if confirmed:
+                made += 1
+            if via_fits and confirmed == len(items):
                 with_via += 1
-            elif vias:
-                no_via.append(f"{reference}.{pad.number}")
-            with board_transaction() as live:
-                live.create_items(items)
-            made += 1
+            elif vias and not via_fits:
+                no_via.append(name)
         lines = [
             f"Escaped {made} pin(s); left {skipped} alone (connected, skipped nets, exposed pads)."
         ]
         if vias:
             lines.append(f"{with_via} stub(s) end in a via.")
+        if with_via:
+            lines.append(
+                "Run pcb_refill_zones() next: filled zones on other layers do not yet "
+                "clear the new vias, and DRC reports that as clearance errors."
+            )
         if no_via:
             lines.append(f"No room for a via (plain stub only): {', '.join(no_via)}.")
         if blocked:
             lines.append(f"No room straight out for: {', '.join(blocked)}.")
+        if unsupported:
+            lines.append(f"No pad copper on the front or back: {', '.join(unsupported)}.")
+        if unconfirmed:
+            lines.append(f"KiCad did not confirm every item for: {', '.join(unconfirmed)}.")
+        if failure:
+            lines.append(failure)
         if not fine_maps:
             lines.append(
                 "This KiCad build cannot map a part of the board, so the stubs were checked "
                 f"on the whole-board grid ({cell_mm} mm or coarser): a stub that only just "
                 "fits may have been refused."
             )
-        lines.append(hint)
+        if made or unconfirmed:
+            lines.append(hint)
         return "\n".join(lines)
 
     @mcp.tool()

@@ -52,42 +52,84 @@ def test_other_refusals_are_not_retried() -> None:
     assert len(client.cells) == 1
 
 
-def test_an_area_is_sent_and_the_answer_says_it_was_used() -> None:
-    class Echo(_Client):
-        def send(self, request: object, response_cls: type) -> object:
-            response = super().send(request, response_cls)
-            self.area = request.area  # type: ignore[attr-defined]
-            response.origin.x_nm = request.area.position.x_nm  # type: ignore[attr-defined]
-            response.origin.y_nm = request.area.position.y_nm  # type: ignore[attr-defined]
-            return response
+class _AreaClient(_Client):
+    """A KiCad with the area field: the grid it answers with is the one asked for."""
 
-    client = Echo(limit_nm=0)
-    grid = route.clearance_map(
-        "N1",
-        ["F_Cu"],
-        cell_mm=0.025,
-        area=(53.5, 49.035, 4.0, 2.0),
-        client=client,  # type: ignore[arg-type]
-    )
+    def send(self, request: object, response_cls: type) -> object:
+        response = super().send(request, response_cls)
+        self.area = request.area  # type: ignore[attr-defined]
+        cell = request.cell.value_nm  # type: ignore[attr-defined]
+        response.origin.x_nm = self.area.position.x_nm
+        response.origin.y_nm = self.area.position.y_nm
+        response.columns = self.area.size.x_nm // cell + 1
+        response.rows = self.area.size.y_nm // cell + 1
+        return response
+
+
+class _WholeBoardClient(_Client):
+    """A KiCad without the area field on a small board: it maps all of it."""
+
+    def __init__(self, origin_nm: tuple[int, int], cells: tuple[int, int]) -> None:
+        super().__init__(limit_nm=0)
+        self.origin_nm, self.size = origin_nm, cells
+
+    def send(self, request: object, response_cls: type) -> object:
+        response = super().send(request, response_cls)
+        response.origin.x_nm, response.origin.y_nm = self.origin_nm
+        response.columns, response.rows = self.size
+        return response
+
+
+def _area_map(client: object, area: tuple[float, float, float, float]) -> dict:  # type: ignore[type-arg]
+    return route.clearance_map("N1", ["F_Cu"], cell_mm=0.025, area=area, client=client)  # type: ignore[arg-type]
+
+
+def test_an_area_is_sent_and_the_grid_comes_back_in_whole_nanometres() -> None:
+    client = _AreaClient(limit_nm=0)
+    grid = _area_map(client, (53.5, 49.035, 4.0, 2.0))
     assert (client.area.position.x_nm, client.area.position.y_nm) == (53_500_000, 49_035_000)
     assert (client.area.size.x_nm, client.area.size.y_nm) == (4_000_000, 2_000_000)
-    assert grid["area_used"] is True and grid["origin"] == (53.5, 49.035)
+    assert grid["origin_nm"] == (53_500_000, 49_035_000) and grid["cell_nm"] == 25_000
+    assert (grid["columns"], grid["rows"]) == (161, 81)
 
 
-def test_a_kicad_without_the_area_field_is_named_not_retried_coarser() -> None:
-    """It maps the whole board at the fine cell and refuses that as too large."""
+def test_a_kicad_that_refuses_the_fitting_area_as_too_large_has_no_area_field() -> None:
+    """It took the request for the whole board at the fine cell."""
     client = _Client(limit_nm=100_000)
     with pytest.raises(route.AreaNotSupportedError):
-        route.clearance_map(
-            "N1",
-            ["F_Cu"],
-            cell_mm=0.025,
-            area=(0.0, 0.0, 4.0, 4.0),
-            client=client,  # type: ignore[arg-type]
-        )
-    assert client.cells == [25_000]
+        _area_map(client, (0.0, 0.0, 4.0, 4.0))
+    assert client.cells == [25_000]  # not asked again with a larger cell
 
 
-def test_without_an_area_the_answer_says_so() -> None:
-    client = _Client(limit_nm=0)
-    assert route.clearance_map("N1", ["F_Cu"], client=client)["area_used"] is False  # type: ignore[arg-type]
+def test_a_whole_board_answer_to_an_area_request_is_recognised() -> None:
+    # Another origin.
+    with pytest.raises(route.AreaNotSupportedError):
+        _area_map(_WholeBoardClient((0, 0), (161, 161)), (53.5, 49.035, 4.0, 4.0))
+    # The origin asked for, by chance, but another size.
+    with pytest.raises(route.AreaNotSupportedError):
+        _area_map(_WholeBoardClient((53_500_000, 49_035_000), (801, 801)), (53.5, 49.035, 4.0, 4.0))
+
+
+def test_an_area_too_large_for_its_cell_is_refused_here_not_taken_for_an_old_kicad() -> None:
+    client = _AreaClient(limit_nm=0)
+    with pytest.raises(ValueError, match="four million cells"):
+        _area_map(client, (0.0, 0.0, 50.0, 50.0))
+    assert client.cells == []
+    with pytest.raises(ValueError, match="above zero"):
+        _area_map(client, (10.0, 10.0, -2.0, 2.0))
+
+
+def test_the_layer_budget_refusal_is_retried_with_a_larger_cell_too() -> None:
+    class Budget(_Client):
+        def send(self, request: object, response_cls: type) -> object:
+            if request.cell.value_nm < self.limit_nm:  # type: ignore[attr-defined]
+                self.cells.append(request.cell.value_nm)  # type: ignore[attr-defined]
+                raise RuntimeError(
+                    "the layers together would need more than sixteen million cells; "
+                    "use a larger cell or fewer layers"
+                )
+            return super().send(request, response_cls)
+
+    client = Budget(limit_nm=100_000)
+    grid = route.clearance_map("N1", ["F_Cu"], cell_mm=0.05, client=client)  # type: ignore[arg-type]
+    assert client.cells == [50_000, 100_000] and grid["cell_nm"] == 100_000

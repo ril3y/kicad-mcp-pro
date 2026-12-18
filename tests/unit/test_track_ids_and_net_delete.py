@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from kipy.proto.common.commands.editor_commands_pb2 import ItemDeletionStatus
+from kipy.proto.common.types import DocumentSpecifier
+from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
 
 from kicad_mcp.server import build_server
 from tests.conftest import call_tool_text
@@ -53,6 +56,10 @@ class _Via:
 class _Board:
     def __init__(self) -> None:
         self.removed: list[str] = []
+        self.immutable: set[str] = set()  # ids KiCad refuses to delete
+        self.silent: set[str] = set()  # ids KiCad does not answer for
+        self.document = DocumentSpecifier()
+        self.client = self
         self.tracks = [
             _Track(_UUID, "48V_KEY_START", (10, 10), (20, 10)),
             _Track("t-key-far", "48V_KEY_START", (60, 10), (70, 10)),
@@ -73,10 +80,25 @@ class _Board:
         return self.vias
 
     def get_nets(self) -> list[_Net]:
-        return [_Net(name) for name in ("48V_KEY_START", "COIL_RTN", "GND", "CONTACTOR_NEG")]
+        names = {"48V_KEY_START", "COIL_RTN", "GND", "CONTACTOR_NEG"}
+        return [_Net(name) for name in sorted(names | {track.net.name for track in self.tracks})]
 
-    def remove_items_by_id(self, ids: list[_Id]) -> None:
-        self.removed = [item.value for item in ids]
+    def send(self, command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        """Answer DeleteItems for each id, as KiCad does."""
+        response = response_cls()
+        response.status = ItemRequestStatus.IRS_OK
+        self.removed = []
+        for kiid in command.item_ids:
+            if kiid.value in self.silent:
+                continue
+            result = response.deleted_items.add()
+            result.id.value = kiid.value
+            if kiid.value in self.immutable:
+                result.status = ItemDeletionStatus.IDS_IMMUTABLE
+            else:
+                result.status = ItemDeletionStatus.IDS_OK
+                self.removed.append(kiid.value)
+        return response
 
 
 @pytest.fixture
@@ -153,6 +175,47 @@ async def test_tracks_or_vias_alone(board: _Board) -> None:
     assert "Nothing to delete" in nothing and "pcb_save" not in nothing
 
 
+@pytest.mark.anyio
+async def test_a_net_name_is_matched_as_written(board: _Board) -> None:
+    """Brackets are not a character class and case counts: "D[0]" is one net only."""
+    board.tracks = [
+        _Track("t-bracket", "D[0]", (10, 10), (20, 10)),
+        _Track("t-plain", "D0", (10, 20), (20, 20)),
+        _Track("t-lower", "d0", (10, 30), (20, 30)),
+        _Track("t-star", "D*", (10, 40), (20, 40)),
+    ]
+    board.vias = []
+    server = build_server("full")
+    planned = await call_tool_text(
+        server, "pcb_delete_net_copper", {"nets": ["D[0]"], "dry_run": True}
+    )
+    assert "Would delete 1 track(s) and 0 via(s) of 1 net(s)" in planned and "- D[0]:" in planned
+    await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["D[0]"]})
+    assert board.removed == ["t-bracket"]
+    await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["d0"]})
+    assert board.removed == ["t-lower"]
+    # "?" and "*" are the wildcards.
+    await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["D?"]})
+    assert set(board.removed) == {"t-plain", "t-star"}
+    # A name that is a net of the board is that net alone, even with a "*" in it.
+    await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["D*"]})
+    assert board.removed == ["t-star"]
+    await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["D*", "D[*"]})
+    assert set(board.removed) == {"t-star", "t-bracket"}
+
+
+@pytest.mark.anyio
+async def test_only_what_kicad_confirms_is_reported_as_deleted(board: _Board) -> None:
+    board.immutable = {"t-key-far"}
+    board.silent = {"v-key"}
+    server = build_server("full")
+    done = await call_tool_text(server, "pcb_delete_net_copper", {"nets": ["48V_KEY_START"]})
+    assert "Deleted 2 track(s) and 0 via(s) of 1 net(s)" in done
+    assert "Refused by KiCad (1): t-key-far (IDS_IMMUTABLE)." in done
+    assert "Not confirmed either way, check the board (1): v-key." in done
+    assert "pcb_save" in done
+
+
 def _router(monkeypatch: pytest.MonkeyPatch, net_width_mm: float) -> dict[str, list[float]]:
     """Stand in for KiCad's planner and router; record the widths they are given."""
     seen: dict[str, list[float]] = {"planned": [], "drawn": []}
@@ -195,14 +258,16 @@ async def test_a_net_without_a_width_is_routed_at_a_real_width(
 
 
 @pytest.mark.anyio
-async def test_the_width_that_was_planned_is_the_width_drawn(
+async def test_a_width_is_stated_to_the_router_only_when_one_was_chosen(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The map's width for a net is not forced on the router, which reads the net's
+    own from the start pad (0 = the router decides)."""
     seen = _router(monkeypatch, net_width_mm=0.5)
     server = build_server("full")
     done = await call_tool_text(server, "pcb_route_connection", _ROUTE)
     assert "no track width" not in done
-    assert seen == {"planned": [0.0], "drawn": [0.5]}
+    assert seen == {"planned": [0.0], "drawn": [0.0]}
     seen["planned"].clear()
     seen["drawn"].clear()
     await call_tool_text(server, "pcb_route_connection", {**_ROUTE, "width_mm": 0.8})
