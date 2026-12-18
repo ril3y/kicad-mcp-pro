@@ -654,15 +654,20 @@ def create_items_confirmed(
     return confirmed, problems
 
 
+UPDATE_OK, UPDATE_REFUSED, UPDATE_UNANSWERED = "ok", "refused", "unanswered"
+
+
 def update_items_confirmed(
     items: list[Any],
     transaction: Callable[[], Any],
-) -> tuple[list[bool], list[str]]:
+) -> tuple[list[str], list[str]]:
     """Ask KiCad to update the items and read its answer for each.
 
-    Returns, item by item, whether KiCad confirmed it, and why not for the rest.
-    KiCad echoes a refused item back with a status, and kipy's update_items drops
-    that status, so its returned list cannot tell a refusal from a success.
+    Returns, item by item, UPDATE_OK, UPDATE_REFUSED (KiCad said no; the item is
+    unchanged) or UPDATE_UNANSWERED (no answer that names the item; it may or may
+    not have changed), and texts saying why for the rest. KiCad echoes a refused
+    item back with a status, and kipy's update_items drops that status, so its
+    returned list cannot tell a refusal from a success.
     """
     from kipy.proto.common.commands.editor_commands_pb2 import (
         ItemStatusCode,
@@ -680,20 +685,28 @@ def update_items_confirmed(
         command.header.document.CopyFrom(board.document)
         response = board.client.send(command, UpdateItemsResponse)
     problems: list[str] = []
+    states = [UPDATE_UNANSWERED] * len(items)
     if response.status != ItemRequestStatus.IRS_OK:
+        # The whole request was turned down: nothing was applied.
         problems.append(f"request {ItemRequestStatus.Name(response.status)}")
-    # KiCad answers in the order of the request.
+        return [UPDATE_REFUSED] * len(items), problems
     results = list(response.updated_items)
-    confirmed = [False] * len(items)
+    if len(results) != len(items):
+        problems.append(f"KiCad answered for {len(results)} of {len(items)} item(s)")
+    # KiCad answers in the order of the request; check each answer names its item.
     for index, result in enumerate(results[: len(items)]):
+        expected = items[index].proto
+        echoed = type(expected)()
+        if not result.item.Unpack(echoed) or echoed.id.value != expected.id.value:
+            problems.append(f"item {index + 1}: the answer is for another item")
+            continue
         if result.status.code == ItemStatusCode.ISC_OK:
-            confirmed[index] = response.status == ItemRequestStatus.IRS_OK
+            states[index] = UPDATE_OK
         else:
+            states[index] = UPDATE_REFUSED
             reason = result.status.error_message or ItemStatusCode.Name(result.status.code)
             problems.append(f"item {index + 1}: {reason}")
-    if len(results) < len(items):
-        problems.append(f"{len(items) - len(results)} item(s) not answered for")
-    return confirmed, problems
+    return states, problems
 
 
 def stub_reach(

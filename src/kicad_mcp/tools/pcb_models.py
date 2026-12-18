@@ -23,11 +23,18 @@ from ..connection import KiCadConnectionError, board_transaction, get_board
 from ..utils import model_paths
 from ..utils.files import write_atomic
 from .metadata import headless_compatible
-from .pcb import _footprint_file, update_items_confirmed
+from .pcb import (
+    UPDATE_OK,
+    UPDATE_REFUSED,
+    UPDATE_UNANSWERED,
+    _footprint_file,
+    update_items_confirmed,
+)
 
 logger = structlog.get_logger(__name__)
 
 _LIST_LIMIT = 40
+_PARTIAL = "WARNING: not all of this was confirmed."
 
 
 @dataclass
@@ -136,12 +143,8 @@ def _apply_live(
     changes: dict[tuple[int, int], str],
     add: dict[int, str],
     transforms: dict[tuple[int, int], model_paths.Transform] | None = None,
-) -> tuple[int, int, list[str]]:
-    """Set the models on the open board.
-
-    Returns how many footprints KiCad confirmed, how many were sent, and what it
-    said about the rest.
-    """
+) -> tuple[list[str], list[str]]:
+    """Set the models on the open board; KiCad's answer per footprint, and why."""
     from kipy.board_types import Footprint3DModel
     from kipy.geometry import Vector3D
 
@@ -174,8 +177,7 @@ def _apply_live(
         footprint = footprints[ordinal]
         place(footprint.definition.models[index], transform)
         touched[ordinal] = footprint
-    confirmed, problems = update_items_confirmed(list(touched.values()), board_transaction)
-    return sum(confirmed), len(touched), problems
+    return update_items_confirmed(list(touched.values()), board_transaction)
 
 
 def _unresolved(paths: Iterable[str], board_dir: Path, cli: Path, major: int) -> Counter[str]:
@@ -344,16 +346,19 @@ def register(mcp: FastMCP) -> None:
         """Apply the changes to the open board or to the file; describe the result."""
         transforms = transforms or {}
         if board is not None:
-            confirmed, wanted, problems = _apply_live(board, footprints, changes, add, transforms)
+            states, problems = _apply_live(board, footprints, changes, add, transforms)
             why = f" ({'; '.join(problems)})" if problems else ""
-            if not confirmed:
-                raise ValueError(f"KiCad did not confirm the update{why}")
-            if confirmed != wanted:
-                return (
-                    f"WARNING: KiCad confirmed only {confirmed} of {wanted} footprint "
-                    f"update(s){why}; check the board before trying again."
-                )
-            return _PERSISTENCE_HINT
+            done = states.count(UPDATE_OK)
+            unknown = states.count(UPDATE_UNANSWERED)
+            if done == len(states):
+                return _PERSISTENCE_HINT
+            if not done and not unknown:
+                raise ValueError(f"KiCad refused the update{why}")
+            return (
+                f"{_PARTIAL} KiCad confirmed {done} of {len(states)} footprint update(s), "
+                f"refused {states.count(UPDATE_REFUSED)} and gave no answer for {unknown}"
+                f"{why}. Look at the board before saving or trying again."
+            )
         if text is None:
             raise ValueError("the board file was not read")
         write_atomic(
@@ -447,7 +452,10 @@ def register(mcp: FastMCP) -> None:
                 note = finish(board, path, loaded.text, loaded.footprints, changes, {})
             except (OSError, ValueError) as exc:
                 return f"3D models not changed: {exc}"
-            lines.append(f"Changed {len(changes)} model reference(s). {note}")
+            if note.startswith(_PARTIAL):
+                lines.append(f"Asked to change {len(changes)} model reference(s). {note}")
+            else:
+                lines.append(f"Changed {len(changes)} model reference(s). {note}")
         major = _kicad_major(str(cli))
         defined = model_paths.variables(path.parent, cli, major)
         lines.extend(
@@ -616,8 +624,9 @@ def register(mcp: FastMCP) -> None:
             )
         else:
             status = "NOT found on this machine"
+        asked = "asked for " if note.startswith(_PARTIAL) else ""
         return (
-            f"{reference} on {where(board, board_file)}: model {index}{source}: "
+            f"{reference} on {where(board, board_file)}: model {index}{source}: {asked}"
             f"{'; '.join(done)}. The model file is {status}. {note}"
         )
 

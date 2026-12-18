@@ -750,7 +750,7 @@ async def test_set_model_tool_sets_the_placement_on_the_open_board(
     no = await call_tool_text(
         server, "pcb_set_footprint_model", {"reference": "U6", "offset_mm": [1, 1, 1]}
     )
-    assert no.startswith("3D model not changed: KiCad did not confirm the update")
+    assert no.startswith("3D model not changed: KiCad refused the update")
     assert "ISC_NONEXISTENT" in no
 
 
@@ -779,3 +779,32 @@ def test_placement_inside_a_file_name_is_never_read_or_rewritten() -> None:
     assert model_paths.footprint_models(library) == [
         ("x (offset (xyz 1 1 1)).wrl", {"offset": (2.0, 2.0, 2.0)})
     ]
+
+
+@pytest.mark.parametrize(
+    ("entry", "complaint"),
+    [
+        ('(model "a.step" (offset (xyz 4 5 6)) (offset (xyz 3 3 3)))', "more than one \\(offset"),
+        ('(model "a.step" (offset (xyz 4 five 6)))', "could not be read"),
+    ],
+)
+def test_a_model_entry_that_cannot_be_read_safely_is_not_rewritten(
+    entry: str, complaint: str
+) -> None:
+    board = _REAL_ENTRY.replace(
+        _REAL_ENTRY[_REAL_ENTRY.index("(model") : _REAL_ENTRY.index("\t)\n)")], entry + "\n"
+    )
+    with pytest.raises(ValueError, match=complaint):
+        model_paths.rewrite_board_models(board, {}, transforms={(0, 0): {"offset": (7, 8, 9)}})
+
+
+def test_placement_lists_with_spaces_are_read_and_rewritten_in_place() -> None:
+    board = _REAL_ENTRY.replace(
+        "(offset\n\t\t\t\t(xyz 4 -2.2 0)\n\t\t\t)", "( offset ( xyz 4 5 6 ) )"
+    )
+    assert _transforms(board)[("U6", 0)]["offset"] == (4.0, 5.0, 6.0)
+    new_text = model_paths.rewrite_board_models(
+        board, {}, transforms={(0, 0): {"offset": (7, 8, 9)}}
+    )
+    assert _transforms(new_text)[("U6", 0)]["offset"] == (7.0, 8.0, 9.0)
+    assert new_text.count("offset") == 1

@@ -284,8 +284,8 @@ async def test_set_field_position_reports_what_kicad_refused_or_ignored(
             ]
         },
     )
-    assert "Updated 1 of 2 field(s) on 1 footprint(s)" in result
-    assert "C1 Reference: KiCad did not confirm the update" in result
+    assert "Fully updated 1 of 2 field(s)" in result
+    assert "Not changed:\n- C1 Reference: refused by KiCad" in result
     assert "ISC_NONEXISTENT" in result
     assert 'R9 Reference "R9": at (1.000, 1.000) mm' in result
 
@@ -293,14 +293,62 @@ async def test_set_field_position_reports_what_kicad_refused_or_ignored(
     refused = await call_tool_text(
         server, "pcb_set_field_position", {"reference": "R9", "x_mm": 5, "y_mm": 5}
     )
-    assert "Updated 0 of 1" in refused and "pcb_save()" not in refused
+    assert "Fully updated 0 of 1" in refused and "pcb_save()" not in refused
 
     board.refuse = set()
     board.ignore_hidden = True
     ignored = await call_tool_text(
         server, "pcb_set_field_position", {"reference": "R9", "hidden": True}
     )
-    assert "Updated 0 of 1" in ignored and "NOT as asked: hidden" in ignored
+    assert "Fully updated 0 of 1" in ignored and "R9 Reference" in ignored
+    assert "Not changed:" in ignored and "not as asked: hidden" in ignored
+
+    # Part of the change landed: it must not be reported as unchanged.
+    both = await call_tool_text(
+        server,
+        "pcb_set_field_position",
+        {"reference": "R9", "x_mm": 11, "y_mm": 22, "hidden": True},
+    )
+    assert "Changed, but not entirely as asked" in both
+    assert "changed: position; NOT as asked: hidden" in both
+    assert "Not changed:" not in both and "pcb_save()" in both
+
+
+@pytest.mark.anyio
+async def test_a_position_kicad_cannot_hold_is_refused_before_sending(live: Any) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20), _footprint("C1", 2000, 40))
+    server = live(board)
+
+    for moves in (
+        [{"reference": "R9", "x_mm": 1, "y_mm": 1}, {"reference": "C1", "x_mm": 3000, "y_mm": 22}],
+        [{"reference": "R9", "x_mm": 1, "y_mm": 1},
+         {"reference": "C1", "x_mm": 200, "y_mm": 0, "relative": True}],
+        [{"reference": "R9", "x_mm": 1e300, "y_mm": 1}],
+    ):  # fmt: skip
+        result = await call_tool_text(server, "pcb_set_field_position", {"moves": moves})
+        assert result.startswith("Nothing was changed."), result
+        assert "outside the area KiCad can hold" in result or "R9" in result
+    assert board.updates == 0
+
+
+@pytest.mark.anyio
+async def test_an_unanswered_update_is_judged_by_the_board(live: Any) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20))
+    real_send = board._send
+
+    def silent(command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        response = real_send(command, response_cls)
+        del response.updated_items[:]
+        return response
+
+    board.client.send = silent
+    server = live(board)
+
+    applied = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "x_mm": 3, "y_mm": 4}
+    )
+    assert "KiCad gave no answer, but the board shows the change" in applied
+    assert "Not changed" not in applied
 
 
 @pytest.mark.anyio

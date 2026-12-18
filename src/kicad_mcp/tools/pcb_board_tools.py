@@ -29,7 +29,7 @@ from ..models.common import _FootprintLike
 from ..utils.layers import resolve_layer
 from ..utils.units import mm_to_nm, nm_to_mm
 from .metadata import requires_kicad_running
-from .pcb import update_items_confirmed
+from .pcb import UPDATE_REFUSED, UPDATE_UNANSWERED, update_items_confirmed
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
 _STANDARD_FIELDS = ("Reference", "Value", "Datasheet", "Description")
@@ -141,6 +141,18 @@ _MOVE_KEYS = {
     "justify": str,
 }
 _CHANGE_KEYS = ("x_mm", "angle", "layer", "hidden", "justify")
+_NM_LIMIT = (-(2**31) + 1, 2**31 - 1)  # KiCad holds board coordinates as int32 nm
+
+
+def _landed(want: dict[str, Any]) -> list[str]:
+    """Names of the changes asked for, as _differences names them."""
+    names = {"position": "position", "angle": "angle", "alignment": "justify"}
+    found = [label for key, label in names.items() if key in want]
+    if "layer_id" in want:
+        found.append("layer")
+    if "hidden" in want:
+        found.append("hidden")
+    return found
 
 
 def _checked_move(entry: Any) -> dict[str, Any]:  # noqa: ANN401 - caller-supplied JSON
@@ -569,6 +581,13 @@ def register(mcp: FastMCP) -> None:
                     px, py = mm_to_nm(want["x_mm"]), mm_to_nm(want["y_mm"])
                     if want["relative"]:
                         px, py = px + footprint.position.x, py + footprint.position.y
+                    if not (
+                        _NM_LIMIT[0] <= px <= _NM_LIMIT[1] and _NM_LIMIT[0] <= py <= _NM_LIMIT[1]
+                    ):
+                        raise ValueError(
+                            f"({nm_to_mm(px):g}, {nm_to_mm(py):g}) mm is outside the area "
+                            "KiCad can hold (about +-2147 mm)"
+                        )
                     target.text.position = Vector2.from_xy(px, py)
                     want["position"] = (px, py)
                 attributes = target.text.attributes
@@ -586,7 +605,7 @@ def register(mcp: FastMCP) -> None:
                     want["layer_id"] = int(target.layer)
                 if "hidden" in want:
                     target.visible = not want["hidden"]
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 problems.append(f"{where}: {exc}")
                 continue
             touched[ref] = footprint
@@ -594,11 +613,11 @@ def register(mcp: FastMCP) -> None:
         if problems:
             return "Nothing was changed. " + "; ".join(problems) + "."
         order = list(touched)
-        confirmed, refusals = update_items_confirmed(
-            [touched[ref] for ref in order], board_transaction
-        )
-        accepted = {ref for ref, ok in zip(order, confirmed, strict=True) if ok}
-        # Read the fields back by footprint id: KiCad may clamp or refuse a value.
+        states, said = update_items_confirmed([touched[ref] for ref in order], board_transaction)
+        state = dict(zip(order, states, strict=True))
+        refused = [key for key in asked if state[key[0]] == UPDATE_REFUSED]
+        said_line = f"KiCad said: {'; '.join(said)}." if said else ""
+        # Read the fields back by footprint id: KiCad may clamp or skip a value.
         ids = {str(touched[ref].id.value): ref for ref in order}
         after: dict[str, Any] = {}
         try:
@@ -607,46 +626,75 @@ def register(mcp: FastMCP) -> None:
                 if ref:
                     after[ref] = footprint
         except Exception as exc:  # noqa: BLE001 - the update itself was already answered
-            lines = [
-                f"KiCad accepted the update of {len(accepted)} of {len(order)} footprint(s), "
-                f"but the board could not be read back ({exc}); the change may have landed."
-            ]
-            lines.append(_PERSISTENCE_HINT)
+            lines = [f"The board could not be read back after the update ({exc})."]
+            if refused:
+                lines.append(
+                    "KiCad refused (unchanged): "
+                    + ", ".join(f"{ref} {name}" for ref, name in refused)
+                )
+            if len(refused) < len(asked):
+                lines.append(
+                    "The other fields may have changed; look at the board before saving or "
+                    "trying again."
+                )
+            if said_line:
+                lines.append(said_line)
             return "\n".join(lines)
         done: list[str] = []
-        failed: list[str] = []
+        partly: list[str] = []
+        unchanged: list[str] = []
+        unknown: list[str] = []
         unverified: list[str] = []
         for (ref, name), want in asked.items():
-            if ref not in accepted:
-                failed.append(f"- {ref} {name}: KiCad did not confirm the update")
-                continue
             now = next(
                 (item for item in _footprint_fields(after[ref]) if _field_name(item) == name),
                 None,
             ) if ref in after else None  # fmt: skip
+            if state[ref] == UPDATE_REFUSED:
+                unchanged.append(f"- {ref} {name}: refused by KiCad")
+                continue
             if now is None:
-                failed.append(f"- {ref} {name}: not found on the board afterwards")
+                unknown.append(f"- {ref} {name}: not found on the board afterwards")
                 continue
             boxes = _field_boxes(now)
             line = f"- {ref} {_describe_field(now, boxes)}"
             differs = _differences(now, want)
-            if differs:
-                failed.append(f"{line} -- NOT as asked: {', '.join(differs)}")
+            landed = [key for key in _landed(want) if key not in differs]
+            if state[ref] == UPDATE_UNANSWERED and differs:
+                unknown.append(
+                    f"{line} -- KiCad gave no answer; not as asked: {', '.join(differs)}"
+                )
                 continue
+            if differs and not landed:
+                unchanged.append(f"{line} -- not as asked: {', '.join(differs)}")
+                continue
+            if differs:
+                partly.append(
+                    f"{line} -- changed: {', '.join(landed)}; NOT as asked: {', '.join(differs)}"
+                )
+                continue
+            if state[ref] == UPDATE_UNANSWERED:
+                line += " (KiCad gave no answer, but the board shows the change)"
             done.append(line)
             if "angle" in want and _angle_not_applied(*boxes):
                 unverified.append(f"{ref} {name}")
-        lines = [
-            f"Updated {len(done)} of {len(asked)} field(s) on {len(accepted)} footprint(s):"
-            if failed
-            else f"Updated {len(done)} field(s) on {len(accepted)} footprint(s):"
-        ]
+        total = len(asked)
+        if len(done) == total:
+            lines = [f"Updated {total} field(s) on {len(order)} footprint(s):"]
+        else:
+            lines = [f"Fully updated {len(done)} of {total} field(s)."]
         lines.extend(done)
-        if failed:
-            lines.append("Not updated:")
-            lines.extend(failed)
-        if refusals:
-            lines.append(f"KiCad said: {'; '.join(refusals)}.")
+        if partly:
+            lines.append("Changed, but not entirely as asked (look before saving or retrying):")
+            lines.extend(partly)
+        if unknown:
+            lines.append("Not known whether changed (look before saving or retrying):")
+            lines.extend(unknown)
+        if unchanged:
+            lines.append("Not changed:")
+            lines.extend(unchanged)
+        if said_line:
+            lines.append(said_line)
         if unverified:
             lines.append(
                 "KiCad reports the new angle, but the box it draws does not match that angle "
@@ -654,7 +702,7 @@ def register(mcp: FastMCP) -> None:
                 "old angle (KiCad builds without the footprint text angle fix do this); "
                 "check after pcb_save() and a reload."
             )
-        if done:
+        if done or partly or unknown:
             lines.append(_PERSISTENCE_HINT)
         return "\n".join(lines)
 

@@ -263,7 +263,7 @@ Transform = dict[str, tuple[float, float, float]]
 TRANSFORM_KEYS = ("offset", "scale", "rotate")
 _NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _XYZ = {
-    key: re.compile(rf"\({key}\s*\(xyz\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)\s*\)")
+    key: re.compile(rf"\(\s*{key}\s*\(\s*xyz\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)\s*\)")
     for key in TRANSFORM_KEYS
 }
 _LIB_ID = re.compile(r'\(footprint\s+("(?:\\.|[^"\\])*"|[^\s()]+)')
@@ -287,11 +287,15 @@ def _transform_children(block: str) -> dict[str, tuple[int, int, tuple[float, fl
     _head, children = top_level_blocks(block, "A model entry")
     found: dict[str, tuple[int, int, tuple[float, float, float]]] = {}
     for start, end, child, _a in children:
-        if child in _XYZ and child not in found:
-            match = _XYZ[child].fullmatch(block[start:end])
-            if match:
-                values = (float(match.group(1)), float(match.group(2)), float(match.group(3)))
-                found[child] = (start, end, values)
+        if child not in _XYZ:
+            continue
+        if child in found:
+            raise ValueError(f"the model entry has more than one ({child} ...) list")
+        match = _XYZ[child].fullmatch(block[start:end])
+        if not match:
+            raise ValueError(f"the model entry's ({child} ...) list could not be read")
+        values = (float(match.group(1)), float(match.group(2)), float(match.group(3)))
+        found[child] = (start, end, values)
     return found
 
 
