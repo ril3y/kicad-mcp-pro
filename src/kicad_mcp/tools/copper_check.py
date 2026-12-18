@@ -20,9 +20,21 @@ class Via:
     net: str
     x: float
     y: float
-    diameter: float  # the largest copper size of its padstack
     drill: float
-    layers: frozenset[str]  # copper layers it connects
+    span: frozenset[str]  # copper layers its hole passes through
+    sizes: dict[str, float]  # copper diameter on each layer it has copper on
+
+    @classmethod
+    def plain(
+        cls, uuid: str, net: str, x: float, y: float, size: float, drill: float,
+        layers: frozenset[str],
+    ) -> Via:  # fmt: skip
+        """A via with the same copper on every layer of its span."""
+        return cls(uuid, net, x, y, drill, layers, dict.fromkeys(layers, size))
+
+    @property
+    def diameter(self) -> float:
+        return max(self.sizes.values(), default=self.drill)
 
 
 @dataclass
@@ -172,25 +184,33 @@ def stacked_vias(vias: list[Via], order: list[str] | None = None) -> list[Findin
                     if other_index <= index:
                         continue
                     other = vias[other_index]
-                    shared = via.layers & other.layers
+                    shared = via.span & other.span
                     if not shared:
                         continue
-                    reach = max(
-                        via.drill / 2 + other.diameter / 2, via.diameter / 2 + other.drill / 2
-                    )
-                    gap = math.dist((via.x, via.y), (other.x, other.y)) - reach
-                    if gap <= 1e-6:
+                    centres = math.dist((via.x, via.y), (other.x, other.y))
+                    hits: dict[str, float] = {}
+                    for layer in shared:
+                        # A hole meets the other's copper there, or the two holes meet.
+                        reach = (via.drill + other.drill) / 2
+                        if layer in other.sizes:
+                            reach = max(reach, via.drill / 2 + other.sizes[layer] / 2)
+                        if layer in via.sizes:
+                            reach = max(reach, via.sizes[layer] / 2 + other.drill / 2)
+                        if centres - reach <= 1e-6:
+                            hits[layer] = reach - centres
+                    if hits:
                         nets = via.net if via.net == other.net else f"{via.net} / {other.net}"
                         findings.append(
                             Finding(
                                 "stacked via",
                                 nets,
-                                _layers_text(shared, order),
+                                _layers_text(set(hits), order),
                                 via.x,
                                 via.y,
                                 via.uuid,
                                 f"hole meets via {other.uuid} (net {other.net or '(none)'}) at "
-                                f"({other.x:.3f}, {other.y:.3f}), {-gap:.3f} mm overlap",
+                                f"({other.x:.3f}, {other.y:.3f}), up to "
+                                f"{max(hits.values()):.3f} mm overlap",
                             )  # fmt: skip
                         )
     return findings
@@ -210,7 +230,7 @@ def vias_in_pads(vias: list[Via], pads: list[Pad], order: list[str] | None = Non
             hits = {
                 layer
                 for layer, ring in pad.shapes.items()
-                if layer in via.layers
+                if layer in via.span
                 and _in_box(point, boxes[(index, layer)])
                 and inside(point, ring)
             }
@@ -255,12 +275,39 @@ def _clip(a: Point, b: Point, box: BoxT) -> tuple[float, float] | None:
     return t0, t1
 
 
+def _samples(
+    track: Track, box: BoxT, spacing: float
+) -> list[tuple[float, Point, tuple[float, float]]]:
+    """Points along the track inside the box: (distance along the track, point, normal).
+
+    Every ``spacing`` mm at most, ends included; a vertex shared by two pieces is
+    one sample, tested against both pieces' normals.
+    """
+    out: list[tuple[float, Point, tuple[float, float]]] = []
+    along = 0.0
+    for a, b in zip(track.path, track.path[1:], strict=False):
+        length = math.dist(a, b)
+        if length == 0:
+            continue
+        span = _clip(a, b, box)
+        if span is not None:
+            normal = (-(b[1] - a[1]) / length, (b[0] - a[0]) / length)
+            t0, t1 = span
+            count = max(1, math.ceil((t1 - t0) * length / spacing))
+            for k in range(count + 1):
+                t = t0 + (t1 - t0) * k / count
+                point = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                out.append((along + t * length, point, normal))
+        along += length
+    return out
+
+
 def _through(track: Track, island: Island, spacing: float) -> tuple[int, float, Point | None]:
-    """Samples along the track that have the island's copper on both sides.
+    """Places along the track with the island's copper on both sides.
 
     Probes go out from the track at a few distances past the zone's own gap, so a
-    wider gap (a net class rule) is still seen. Returns (hits, longest run of
-    consecutive hits in mm, first hit).
+    wider gap (a net class rule) is still seen. Returns (number of distinct places,
+    longest stretch of consecutive places in mm, first place).
     """
     base = track.width / 2 + island.clearance
     probes = (base + 0.05, base + 0.25, base + 0.5)
@@ -271,32 +318,37 @@ def _through(track: Track, island: Island, spacing: float) -> tuple[int, float, 
         island.box[2] + reach,
         island.box[3] + reach,
     )
+
+    def both_sides(point: Point, normal: tuple[float, float]) -> bool:
+        (px, py), (nx, ny) = point, normal
+        if not any(island.filled((px + nx * d, py + ny * d)) for d in probes):
+            return False
+        return any(island.filled((px - nx * d, py - ny * d)) for d in probes)
+
+    # One verdict per distinct distance along the track; a shared vertex counts once.
+    verdicts: dict[float, tuple[bool, Point]] = {}
+    for along, point, normal in _samples(track, box, spacing):
+        key = round(along, 6)
+        hit = both_sides(point, normal)
+        earlier = verdicts.get(key)
+        verdicts[key] = (hit or (earlier is not None and earlier[0]), point)
     hits = 0
-    run = longest = 0.0
+    longest = 0.0
     first: Point | None = None
-    for a, b in zip(track.path, track.path[1:], strict=False):
-        length = math.dist(a, b)
-        if length == 0:
-            continue
-        span = _clip(a, b, box)
-        if span is None:
-            run = 0.0
-            continue
-        nx, ny = -(b[1] - a[1]) / length, (b[0] - a[0]) / length
-        t0, t1 = span
-        count = max(1, math.ceil((t1 - t0) * length / spacing))
-        step = (t1 - t0) * length / count
-        for k in range(count + 1):
-            t = t0 + (t1 - t0) * k / count
-            px, py = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
-            left = any(island.filled((px + nx * d, py + ny * d)) for d in probes)
-            if left and any(island.filled((px - nx * d, py - ny * d)) for d in probes):
-                hits += 1
-                first = first or (px, py)
-                run += step if k else 0.0
-                longest = max(longest, run)
-            else:
-                run = 0.0
+    run_start: float | None = None
+    previous: float | None = None
+    for along in sorted(verdicts):
+        hit, point = verdicts[along]
+        if previous is not None and along - previous > spacing * 1.01:
+            run_start = None  # a stretch that was not sampled breaks the run
+        if hit:
+            hits += 1
+            first = first or point
+            run_start = along if run_start is None else run_start
+            longest = max(longest, along - run_start)
+        else:
+            run_start = None
+        previous = along
     return hits, longest, first
 
 
@@ -334,8 +386,8 @@ def tracks_in_islands(
                 continue
             extent = (
                 f"for about {longest:.2f} mm"
-                if hits > 1
-                else "at one point only (may be opposite thermal spokes or a neck)"
+                if longest > 0
+                else f"at {hits} separate point(s) only (may be opposite thermal spokes or a neck)"
             )
             findings.append(
                 Finding(

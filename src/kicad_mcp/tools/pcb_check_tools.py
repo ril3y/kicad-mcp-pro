@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from kipy.board_types import ArcTrack
+from kipy.proto.board import board_commands_pb2
 from kipy.proto.board.board_types_pb2 import BoardLayer, PadType
 from mcp.server.fastmcp import FastMCP
 
@@ -147,12 +148,73 @@ def _span(start: int, end: int, order: list[str]) -> list[str] | None:
     return order[low : high + 1]
 
 
+def _bl(name: str) -> int:
+    """In1.Cu -> BL_In1_Cu."""
+    return int(getattr(BoardLayer, "BL_" + name.replace(".", "_")))
+
+
+def _presence(
+    board: Any,  # noqa: ANN401 - kipy Board
+    items: Sequence[Any],
+    layers: list[str],
+) -> dict[str, dict[str, bool]] | None:
+    """Whether each pad or via has copper on each layer, as KiCad says; None if unknown.
+
+    Layers KiCad answers "unknown" for are left out of an item's entry.
+    """
+    if not items:
+        return {}
+    command = board_commands_pb2.CheckPadstackPresenceOnLayers()
+    try:
+        command.board.CopyFrom(board.document)
+        command.items.extend([item.id for item in items])
+        command.layers.extend([_bl(name) for name in layers])
+        response = board.client.send(command, board_commands_pb2.PadstackPresenceResponse)
+    except Exception:  # noqa: BLE001 - an older KiCad, or no answer
+        return None
+    known: dict[str, dict[str, bool]] = {}
+    for entry in response.entries:
+        if entry.presence == board_commands_pb2.PSP_UNKNOWN:
+            continue
+        known.setdefault(entry.item.value, {})[_layer_name(int(entry.layer))] = (
+            entry.presence == board_commands_pb2.PSP_PRESENT
+        )
+    return known
+
+
+def _copper_size(padstack: Any, layer: str) -> float | None:  # noqa: ANN401 - kipy PadStack
+    """The padstack's copper diameter on a layer, by its mode, in mm."""
+    entries = {}
+    for entry in getattr(padstack, "copper_layers", []):
+        try:
+            entries[_layer_name(int(entry.layer))] = max(int(entry.size.x), int(entry.size.y))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if not entries:
+        return None
+    if layer in entries:
+        size = entries[layer]
+    elif layer not in ("F.Cu", "B.Cu") and "In1.Cu" in entries:
+        size = entries["In1.Cu"]  # front / inner / back: In1 holds the inner size
+    elif "F.Cu" in entries:
+        size = entries["F.Cu"]  # normal: one size for every layer
+    else:
+        size = next(iter(entries.values()))
+    return float(nm_to_mm(size))
+
+
 def _read_vias(board: Any, order: list[str], notes: _Coverage) -> list[copper_check.Via]:  # noqa: ANN401
+    raw = list(cast(Iterable[Any], board.get_vias()))
+    presence = _presence(board, raw, order)
+    if presence is None:
+        notes.add(
+            "KiCad did not say which layers carry via copper; every layer of a span was assumed"
+        )
+        presence = {}
     vias: list[copper_check.Via] = []
-    assumed = 0
-    for via in cast(Iterable[Any], board.get_vias()):
+    assumed = unknown = 0
+    for via in raw:
         padstack = via.padstack
-        span = None
         try:
             drill = padstack.drill
             span = _span(int(drill.start_layer), int(drill.end_layer), order)
@@ -161,25 +223,29 @@ def _read_vias(board: Any, order: list[str], notes: _Coverage) -> list[copper_ch
         if span is None:
             span = list(order)
             assumed += 1
-        sizes = []
-        for layer in getattr(padstack, "copper_layers", []):
-            try:
-                sizes.append(max(int(layer.size.x), int(layer.size.y)))
-            except (AttributeError, TypeError, ValueError):
-                continue
-        diameter = max(sizes) if sizes else int(via.diameter)
+        known = presence.get(str(via.id.value), {})
+        sizes: dict[str, float] = {}
+        for layer in span:
+            if known.get(layer) is False:
+                continue  # unused annulus removed there
+            if layer not in known:
+                unknown += 1
+            size = _copper_size(padstack, layer)
+            sizes[layer] = size if size is not None else float(nm_to_mm(int(via.diameter)))
         vias.append(
             copper_check.Via(
                 str(via.id.value),
                 _net(via),
                 *_xy(via.position),
-                float(nm_to_mm(diameter)),
                 float(nm_to_mm(int(via.drill_diameter))),
                 frozenset(span),
+                sizes,
             )  # fmt: skip
         )
     if assumed:
         notes.add(f"{assumed} via(s) gave no layer span and were taken as through vias")
+    if unknown and presence:
+        notes.add(f"copper presence was unknown on {unknown} via layer(s); copper was assumed")
     return vias
 
 
@@ -235,11 +301,21 @@ def _read_pads(
                     layers,
                 )  # fmt: skip
             )
+    presence = _presence(board, raw, order)
+    if presence is None:
+        notes.add(
+            "KiCad did not say which layers carry pad copper; "
+            "through pads were taken as on every layer"
+        )
+    else:
+        for pad in pads:
+            known = presence.get(pad.uuid, {})
+            pad.layers = frozenset(name for name in pad.layers if known.get(name, True))
     if not with_shapes:
         return pads
     missing = 0
     for name in order:
-        layer = int(getattr(BoardLayer, "BL_" + name.replace(".", "_")))
+        layer = _bl(name)
         group = [index for index, pad in enumerate(pads) if name in pad.layers]
         polygons = _shapes(board, [raw[index] for index in group], layer)
         for index, polygon in zip(group, polygons, strict=True):
