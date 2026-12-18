@@ -464,3 +464,27 @@ async def test_a_damaged_echoed_item_is_no_answer(live: Any) -> None:  # noqa: A
     )
     assert "KiCad gave no answer, but the board shows the change" in result
     assert "an answer names no item that was sent" in result
+
+
+@pytest.mark.anyio
+async def test_a_field_already_as_asked_is_sent_unchanged_with_its_footprint(
+    live: Any,  # noqa: ANN401
+) -> None:
+    board = _Board(_footprint("R9", 10, 20))
+    server = live(board)
+
+    result = await call_tool_text(
+        server,
+        "pcb_set_field_position",
+        {
+            "moves": [
+                {"reference": "R9", "x_mm": 10.000001, "y_mm": 19, "angle": 0.005},
+                {"reference": "R9", "field": "Value", "hidden": False},
+            ]
+        },
+    )
+    assert "Already as asked (not sent):\n- R9 Reference" in result
+    stored = board.footprints[0].reference_field.text
+    assert (stored.position.x, stored.position.y) == (10 * _MM, 19 * _MM)
+    assert stored.attributes.angle == 0
+    assert board.footprints[0].value_field.visible

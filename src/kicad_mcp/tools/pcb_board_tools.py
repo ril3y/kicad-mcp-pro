@@ -638,6 +638,9 @@ def register(mcp: FastMCP) -> None:
                 key for key in asked_now if not _differences(original, {key: asked_now[key]})
             }
             if want["noop"] == set(asked_now):
+                # Put back what was written, so a footprint sent for another of its
+                # fields carries this one exactly as it was.
+                target.proto.CopyFrom(original.proto)
                 already[key] = f"- {ref} {_describe_field(original)}"
                 continue
             touched[ref] = footprint
