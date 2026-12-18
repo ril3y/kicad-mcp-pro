@@ -76,6 +76,7 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
             "pcb_get_board_summary",
             "pcb_get_tracks",
             "pcb_get_vias",
+            "pcb_check_copper",
             "pcb_get_footprints",
             "pcb_get_nets",
             "pcb_get_zones",
