@@ -1,4 +1,4 @@
-"""Copper checks that DRC does not make: stacked vias, vias in pads, tracks in islands.
+"""Copper checks that DRC does not make: stacked vias, vias in pads, tracks through pours.
 
 Pure geometry in mm, so the rules can be tested without KiCad. The tool that
 reads the board is ``pcb_check_copper`` in ``pcb_check_tools``.
@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 Point = tuple[float, float]
 Ring = list[Point]
+BoxT = tuple[float, float, float, float]
 
 
 @dataclass
@@ -19,8 +20,9 @@ class Via:
     net: str
     x: float
     y: float
-    diameter: float
+    diameter: float  # the largest copper size of its padstack
     drill: float
+    layers: frozenset[str]  # copper layers it connects
 
 
 @dataclass
@@ -31,7 +33,7 @@ class Pad:
     x: float
     y: float
     layers: frozenset[str]  # copper layer names the pad is on
-    shape: Ring  # outline on the layer it was read from
+    shapes: dict[str, Ring] = field(default_factory=dict)  # layer -> outline, where read
 
 
 @dataclass
@@ -39,9 +41,35 @@ class Track:
     uuid: str
     net: str
     layer: str
-    start: Point
-    end: Point
+    path: list[Point]  # a straight track has two points; an arc is followed closely
     width: float = 0.2
+
+
+_BAND_MM = 0.25
+
+
+class _Bands:
+    """A ring's edges bucketed by horizontal band, for fast even-odd tests."""
+
+    def __init__(self, ring: Ring) -> None:
+        self.bands: dict[int, list[tuple[float, float, float, float]]] = {}
+        count = len(ring)
+        for i in range(count):
+            ax, ay = ring[i]
+            bx, by = ring[(i + 1) % count]
+            if ay == by:
+                continue  # a level edge never crosses a horizontal ray
+            low, high = min(ay, by), max(ay, by)
+            for band in range(math.floor(low / _BAND_MM), math.floor(high / _BAND_MM) + 1):
+                self.bands.setdefault(band, []).append((ax, ay, bx, by))
+
+    def inside(self, point: Point) -> bool:
+        x, y = point
+        hit = False
+        for ax, ay, bx, by in self.bands.get(math.floor(y / _BAND_MM), ()):
+            if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+                hit = not hit
+        return hit
 
 
 @dataclass
@@ -52,21 +80,25 @@ class Island:
     outline: Ring
     holes: list[Ring] = field(default_factory=list)
     clearance: float = 0.2  # the zone's copper clearance
-    box: tuple[float, float, float, float] = field(init=False)
+    box: BoxT = field(init=False)
+    _outline: _Bands = field(init=False, repr=False)
+    _holes: list[tuple[BoxT, _Bands]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.box = ring_box(self.outline)
+        self._outline = _Bands(self.outline)
+        self._holes = [(ring_box(hole), _Bands(hole)) for hole in self.holes]
 
     def filled(self, point: Point) -> bool:
         """Whether the point is on this island's copper (inside, not in a hole)."""
-        if not _in_box(point, self.box) or not inside(point, self.outline):
+        if not _in_box(point, self.box) or not self._outline.inside(point):
             return False
-        return not any(inside(point, hole) for hole in self.holes)
+        return not any(_in_box(point, box) and bands.inside(point) for box, bands in self._holes)
 
 
 @dataclass
 class Finding:
-    kind: str  # "stacked via", "via in pad", "track in island"
+    kind: str  # "stacked via", "via in pad", "track through pour"
     net: str
     layer: str
     x: float
@@ -81,7 +113,7 @@ class Finding:
         )
 
 
-def ring_box(ring: Ring) -> tuple[float, float, float, float]:
+def ring_box(ring: Ring) -> BoxT:
     xs = [p[0] for p in ring] or [0.0]
     ys = [p[1] for p in ring] or [0.0]
     return (min(xs), min(ys), max(xs), max(ys))
@@ -114,24 +146,35 @@ def _on_segment(p: Point, a: Point, b: Point, tol: float = 1e-6) -> bool:
     )
 
 
-def _in_box(point: Point, box: tuple[float, float, float, float]) -> bool:
+def _in_box(point: Point, box: BoxT) -> bool:
     return box[0] <= point[0] <= box[2] and box[1] <= point[1] <= box[3]
 
 
-def stacked_vias(vias: list[Via], cell: float = 2.0) -> list[Finding]:
-    """Pairs of vias where the hole of one overlaps or touches the copper of the other."""
+def _layers_text(layers: frozenset[str] | set[str], order: list[str] | None = None) -> str:
+    rank = {name: index for index, name in enumerate(order or [])}
+    return ",".join(sorted(layers, key=lambda name: (rank.get(name, 999), name)))
+
+
+def stacked_vias(vias: list[Via], order: list[str] | None = None) -> list[Finding]:
+    """Pairs of vias on a shared layer where the hole of one meets the copper of the other."""
+    if not vias:
+        return []
+    cell = max(2.0, max(via.diameter for via in vias))  # no pair reaches past one cell
     grid: dict[tuple[int, int], list[int]] = {}
     for index, via in enumerate(vias):
-        grid.setdefault((int(via.x // cell), int(via.y // cell)), []).append(index)
+        grid.setdefault((math.floor(via.x / cell), math.floor(via.y / cell)), []).append(index)
     findings: list[Finding] = []
     for index, via in enumerate(vias):
-        gx, gy = int(via.x // cell), int(via.y // cell)
+        gx, gy = math.floor(via.x / cell), math.floor(via.y / cell)
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 for other_index in grid.get((gx + dx, gy + dy), []):
                     if other_index <= index:
                         continue
                     other = vias[other_index]
+                    shared = via.layers & other.layers
+                    if not shared:
+                        continue
                     reach = max(
                         via.drill / 2 + other.diameter / 2, via.diameter / 2 + other.drill / 2
                     )
@@ -142,7 +185,7 @@ def stacked_vias(vias: list[Via], cell: float = 2.0) -> list[Finding]:
                             Finding(
                                 "stacked via",
                                 nets,
-                                "all",
+                                _layers_text(shared, order),
                                 via.x,
                                 via.y,
                                 via.uuid,
@@ -153,21 +196,32 @@ def stacked_vias(vias: list[Via], cell: float = 2.0) -> list[Finding]:
     return findings
 
 
-def vias_in_pads(vias: list[Via], pads: list[Pad]) -> list[Finding]:
-    """Vias whose centre lies on a pad, of any net."""
+def vias_in_pads(vias: list[Via], pads: list[Pad], order: list[str] | None = None) -> list[Finding]:
+    """Vias whose centre lies on a pad's copper, on a layer both are on, of any net."""
     findings: list[Finding] = []
-    boxes = [ring_box(pad.shape) for pad in pads]
+    boxes = {
+        (index, layer): ring_box(ring)
+        for index, pad in enumerate(pads)
+        for layer, ring in pad.shapes.items()
+    }
     for via in vias:
-        for pad, box in zip(pads, boxes, strict=True):
-            if not _in_box((via.x, via.y), box) or not inside((via.x, via.y), pad.shape):
+        point = (via.x, via.y)
+        for index, pad in enumerate(pads):
+            hits = {
+                layer
+                for layer, ring in pad.shapes.items()
+                if layer in via.layers
+                and _in_box(point, boxes[(index, layer)])
+                and inside(point, ring)
+            }
+            if not hits:
                 continue
             same = "same net" if pad.net == via.net else f"pad net {pad.net or '(none)'}"
-            layer = ", ".join(sorted(pad.layers))
             findings.append(
                 Finding(
                     "via in pad",
                     via.net,
-                    layer,
+                    _layers_text(hits, order),
                     via.x,
                     via.y,
                     via.uuid,
@@ -177,76 +231,8 @@ def vias_in_pads(vias: list[Via], pads: list[Pad]) -> list[Finding]:
     return findings
 
 
-def tracks_in_islands(tracks: list[Track], islands: list[Island], pads: list[Pad]) -> list[Finding]:
-    """Tracks on an inner layer that run through another net's zone island.
-
-    A track runs through an island when, at some point along it, the island's copper
-    lies on both sides of it, just beyond the gap the zone keeps around the track.
-    It is left out when its own net has a pad on that layer inside the island
-    outline, since the track then has a reason to be there.
-    """
-    by_layer: dict[str, list[Island]] = {}
-    for island in islands:
-        by_layer.setdefault(island.layer, []).append(island)
-    findings: list[Finding] = []
-    for track in tracks:
-        if track.layer in ("F.Cu", "B.Cu"):
-            continue
-        (ax, ay), (bx, by) = track.start, track.end
-        length = math.dist(track.start, track.end)
-        if length == 0:
-            continue
-        nx, ny = -(by - ay) / length, (bx - ax) / length  # unit normal
-        samples = max(2, min(50, int(length / 0.5)))
-        middle = ((ax + bx) / 2, (ay + by) / 2)
-        for island in by_layer.get(track.layer, []):
-            if island.net == track.net:
-                continue
-            reach = track.width / 2 + island.clearance + 0.05
-            box = (
-                island.box[0] - reach,
-                island.box[1] - reach,
-                island.box[2] + reach,
-                island.box[3] + reach,
-            )
-            if not (_in_box(track.start, box) or _in_box(track.end, box) or _in_box(middle, box)):
-                if not _segment_meets_box(track.start, track.end, box):
-                    continue
-            through = None
-            for k in range(1, samples):
-                t = k / samples
-                px, py = ax + (bx - ax) * t, ay + (by - ay) * t
-                left = (px + nx * reach, py + ny * reach)
-                right = (px - nx * reach, py - ny * reach)
-                if island.filled(left) and island.filled(right):
-                    through = (px, py)
-                    break
-            if through is None:
-                continue
-            if any(
-                pad.net == track.net
-                and track.layer in pad.layers
-                and _in_box((pad.x, pad.y), island.box)
-                and inside((pad.x, pad.y), island.outline)
-                for pad in pads
-            ):
-                continue
-            findings.append(
-                Finding(
-                    "track in island",
-                    track.net,
-                    track.layer,
-                    through[0],
-                    through[1],
-                    track.uuid,
-                    f"runs through an island of zone {island.zone} (net {island.net or '(none)'})",
-                )  # fmt: skip
-            )
-    return findings
-
-
-def _segment_meets_box(a: Point, b: Point, box: tuple[float, float, float, float]) -> bool:
-    """Whether segment a-b passes through the box (Liang-Barsky clip)."""
+def _clip(a: Point, b: Point, box: BoxT) -> tuple[float, float] | None:
+    """The part of segment a-b inside the box, as (t0, t1), or None (Liang-Barsky)."""
     t0, t1 = 0.0, 1.0
     dx, dy = b[0] - a[0], b[1] - a[1]
     for p, q in (
@@ -257,7 +243,7 @@ def _segment_meets_box(a: Point, b: Point, box: tuple[float, float, float, float
     ):
         if p == 0:
             if q < 0:
-                return False
+                return None
             continue
         t = q / p
         if p < 0:
@@ -265,5 +251,102 @@ def _segment_meets_box(a: Point, b: Point, box: tuple[float, float, float, float
         else:
             t1 = min(t1, t)
         if t0 > t1:
-            return False
-    return True
+            return None
+    return t0, t1
+
+
+def _through(track: Track, island: Island, spacing: float) -> tuple[int, float, Point | None]:
+    """Samples along the track that have the island's copper on both sides.
+
+    Probes go out from the track at a few distances past the zone's own gap, so a
+    wider gap (a net class rule) is still seen. Returns (hits, longest run of
+    consecutive hits in mm, first hit).
+    """
+    base = track.width / 2 + island.clearance
+    probes = (base + 0.05, base + 0.25, base + 0.5)
+    reach = probes[-1]
+    box = (
+        island.box[0] - reach,
+        island.box[1] - reach,
+        island.box[2] + reach,
+        island.box[3] + reach,
+    )
+    hits = 0
+    run = longest = 0.0
+    first: Point | None = None
+    for a, b in zip(track.path, track.path[1:], strict=False):
+        length = math.dist(a, b)
+        if length == 0:
+            continue
+        span = _clip(a, b, box)
+        if span is None:
+            run = 0.0
+            continue
+        nx, ny = -(b[1] - a[1]) / length, (b[0] - a[0]) / length
+        t0, t1 = span
+        count = max(1, math.ceil((t1 - t0) * length / spacing))
+        step = (t1 - t0) * length / count
+        for k in range(count + 1):
+            t = t0 + (t1 - t0) * k / count
+            px, py = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+            left = any(island.filled((px + nx * d, py + ny * d)) for d in probes)
+            if left and any(island.filled((px - nx * d, py - ny * d)) for d in probes):
+                hits += 1
+                first = first or (px, py)
+                run += step if k else 0.0
+                longest = max(longest, run)
+            else:
+                run = 0.0
+    return hits, longest, first
+
+
+def tracks_in_islands(
+    tracks: list[Track], islands: list[Island], pads: list[Pad], spacing: float = 0.25
+) -> list[Finding]:
+    """Candidates: inner-layer tracks that run through another net's zone island.
+
+    At some sample along the track (every ``spacing`` mm, within reach of the
+    island), the island's copper lies on both sides of it. One finding per track
+    and island, with how far the run goes; a single sample is flagged as such,
+    since opposite thermal spokes or a neck can give it. Left out when the track's
+    own net has a pad on that layer inside the island outline.
+    """
+    by_layer: dict[str, list[Island]] = {}
+    for island in islands:
+        by_layer.setdefault(island.layer, []).append(island)
+    findings: list[Finding] = []
+    for track in tracks:
+        if track.layer in ("F.Cu", "B.Cu") or len(track.path) < 2:
+            continue
+        for island in by_layer.get(track.layer, []):
+            if island.net == track.net:
+                continue
+            hits, longest, first = _through(track, island, spacing)
+            if not hits or first is None:
+                continue
+            if any(
+                pad.net == track.net
+                and track.layer in pad.layers
+                and _in_box((pad.x, pad.y), island.box)
+                and inside((pad.x, pad.y), island.outline)
+                for pad in pads
+            ):
+                continue
+            extent = (
+                f"for about {longest:.2f} mm"
+                if hits > 1
+                else "at one point only (may be opposite thermal spokes or a neck)"
+            )
+            findings.append(
+                Finding(
+                    "track through pour",
+                    track.net,
+                    track.layer,
+                    first[0],
+                    first[1],
+                    track.uuid,
+                    f"zone {island.zone} (net {island.net or '(none)'}) has copper on both "
+                    f"sides {extent}",
+                )  # fmt: skip
+            )
+    return findings

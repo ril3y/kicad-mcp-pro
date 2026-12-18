@@ -1,4 +1,4 @@
-"""Copper checks: stacked vias, vias in pads, inner tracks through other nets' islands."""
+"""Copper checks: stacked vias, vias in pads, inner tracks through other nets' pours."""
 
 from __future__ import annotations
 
@@ -12,10 +12,19 @@ from kicad_mcp.tools.copper_check import (
     tracks_in_islands,
     vias_in_pads,
 )
+from kicad_mcp.utils.arc_geometry import arc_points
+
+_ALL = frozenset({"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"})
+_ORDER = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
 
 
 def _square(x1: float, y1: float, x2: float, y2: float) -> list[tuple[float, float]]:
     return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+
+
+def _via(uuid: str, net: str, x: float, y: float, size: float = 0.6, drill: float = 0.3,
+         layers: frozenset[str] = _ALL) -> Via:  # fmt: skip
+    return Via(uuid, net, x, y, size, drill, layers)
 
 
 def test_inside_counts_the_outline_as_inside() -> None:
@@ -25,25 +34,52 @@ def test_inside_counts_the_outline_as_inside() -> None:
 
 def test_touching_or_overlapping_vias_are_stacked_and_apart_ones_are_not() -> None:
     vias = [
-        Via("a", "GND", 0.0, 0.0, 0.6, 0.3),
-        Via("b", "GND", 0.45, 0.0, 0.6, 0.3),  # hole edge 0.3 from a's centre = a's copper
-        Via("c", "3V3", 5.0, 0.0, 0.6, 0.3),
-        Via("d", "SIG", 5.6, 0.0, 0.6, 0.3),  # 0.6 apart: copper touches, holes clear
+        _via("a", "GND", 0.0, 0.0),
+        _via("b", "GND", 0.45, 0.0),  # hole edge 0.3 from a's centre = a's copper
+        _via("c", "3V3", 5.0, 0.0),
+        _via("d", "SIG", 5.6, 0.0),  # 0.6 apart: copper touches, holes clear
     ]
-    found = stacked_vias(vias)
-    assert [(f.uuid, f.net) for f in found] == [("a", "GND")]
+    found = stacked_vias(vias, _ORDER)
+    assert [(f.uuid, f.net, f.layer) for f in found] == [("a", "GND", "F.Cu,In1.Cu,In2.Cu,B.Cu")]
     assert "via b" in found[0].detail and "overlap" in found[0].detail
 
 
+def test_large_vias_two_grid_cells_apart_are_still_compared() -> None:
+    vias = [_via("a", "X", 1.95, 0.0, 3.0, 1.5), _via("b", "Y", 4.05, 0.0, 3.0, 1.5)]
+    assert [f.uuid for f in stacked_vias(vias)] == ["a"]
+
+
+def test_blind_vias_on_different_layers_are_not_stacked() -> None:
+    top = _via("top", "A", 0.0, 0.0, layers=frozenset({"F.Cu", "In1.Cu"}))
+    bottom = _via("bottom", "B", 0.0, 0.0, layers=frozenset({"In2.Cu", "B.Cu"}))
+    assert stacked_vias([top, bottom], _ORDER) == []
+    shared = _via("mid", "C", 0.1, 0.0, layers=frozenset({"In1.Cu", "In2.Cu"}))
+    found = stacked_vias([top, shared], _ORDER)
+    assert [(f.uuid, f.layer) for f in found] == [("top", "In1.Cu")]
+
+
 def test_a_via_on_a_pad_is_found_with_the_pad_net() -> None:
-    pads = [Pad("p1", "VCC", "U1 pad 3", 10, 10, frozenset({"F.Cu"}), _square(9, 9, 11, 11))]
-    vias = [Via("v1", "VCC", 10.2, 10.1, 0.6, 0.3), Via("v2", "GND", 10.9, 9.5, 0.6, 0.3)]
-    vias.append(Via("v3", "GND", 12.0, 10.0, 0.6, 0.3))
-    found = vias_in_pads(vias, pads)
-    assert [(f.uuid, f.detail) for f in found] == [
-        ("v1", "inside U1 pad 3 (same net)"),
-        ("v2", "inside U1 pad 3 (pad net VCC)"),
+    pad = Pad("p1", "VCC", "U1 pad 3", 10, 10, frozenset({"F.Cu"}))
+    pad.shapes["F.Cu"] = _square(9, 9, 11, 11)
+    vias = [_via("v1", "VCC", 10.2, 10.1), _via("v2", "GND", 10.9, 9.5), _via("v3", "GND", 12, 10)]
+    found = vias_in_pads(vias, [pad], _ORDER)
+    assert [(f.uuid, f.layer, f.detail) for f in found] == [
+        ("v1", "F.Cu", "inside U1 pad 3 (same net)"),
+        ("v2", "F.Cu", "inside U1 pad 3 (pad net VCC)"),
     ]
+
+
+def test_a_buried_via_under_a_front_pad_is_not_in_it() -> None:
+    pad = Pad("p1", "VCC", "U1 pad 3", 10, 10, frozenset({"F.Cu"}), {"F.Cu": _square(9, 9, 11, 11)})
+    buried = _via("v", "GND", 10, 10, layers=frozenset({"In1.Cu", "In2.Cu"}))
+    assert vias_in_pads([buried], [pad]) == []
+
+
+def test_each_side_of_a_through_pad_is_tested() -> None:
+    pad = Pad("p", "X", "J1 pad 1", 0, 0, _ALL)
+    pad.shapes = {"F.Cu": _square(-0.5, -0.5, 0.5, 0.5), "B.Cu": _square(-1, -1, 1, 1)}
+    found = vias_in_pads([_via("v", "Y", 0.75, 0.0)], [pad], _ORDER)
+    assert [(f.uuid, f.layer) for f in found] == [("v", "B.Cu")]
 
 
 def _plane(net: str = "3V3") -> Island:
@@ -53,30 +89,66 @@ def _plane(net: str = "3V3") -> Island:
     return Island("IN2_3V3", net, "In2.Cu", outline, [], 0.2)
 
 
-def test_a_track_cutting_through_a_pour_from_its_edge_is_found() -> None:
+def _track(
+    uuid: str, net: str, layer: str, a: tuple[float, float], b: tuple[float, float]
+) -> Track:
+    return Track(uuid, net, layer, [a, b], 0.2)
+
+
+def test_a_track_cutting_through_a_pour_from_its_edge_is_found_with_its_length() -> None:
     # The fill outline goes round the slot, so the track is outside the outline;
     # the copper on both sides still shows it runs through.
-    track = Track("t1", "SIG", "In2.Cu", (-1.0, 5.0), (5.8, 5.0), 0.2)
-    found = tracks_in_islands([track], [_plane()], [])
+    found = tracks_in_islands([_track("t1", "SIG", "In2.Cu", (-1, 5), (5.8, 5))], [_plane()], [])
     assert [(f.uuid, f.net, f.layer) for f in found] == [("t1", "SIG", "In2.Cu")]
-    assert "zone IN2_3V3 (net 3V3)" in found[0].detail
+    assert "zone IN2_3V3 (net 3V3) has copper on both sides for about" in found[0].detail
+    length = float(found[0].detail.split("about ")[1].split(" mm")[0])
+    assert 5.0 < length < 6.5
 
 
 def test_a_track_in_a_hole_of_a_pour_is_found() -> None:
     island = Island("GND", "GND", "In1.Cu", _square(0, 0, 10, 10), [_square(2, 4.7, 8, 5.3)])
-    track = Track("t2", "SIG", "In1.Cu", (2.5, 5.0), (7.5, 5.0), 0.2)
+    track = _track("t2", "SIG", "In1.Cu", (2.5, 5.0), (7.5, 5.0))
     assert len(tracks_in_islands([track], [island], [])) == 1
 
 
-def test_same_net_outer_layer_edge_and_pad_cases_are_left_out() -> None:
+def test_same_net_outer_layer_elsewhere_and_pad_cases_are_left_out() -> None:
     plane = _plane()
     cases = [
-        Track("same", "3V3", "In2.Cu", (-1.0, 5.0), (5.8, 5.0)),
-        Track("outer", "SIG", "F.Cu", (-1.0, 5.0), (5.8, 5.0)),
-        Track("elsewhere", "SIG", "In2.Cu", (12.0, 2.0), (12.0, 8.0)),
-        Track("other-layer", "SIG", "In1.Cu", (-1.0, 5.0), (5.8, 5.0)),
+        _track("same", "3V3", "In2.Cu", (-1, 5), (5.8, 5)),
+        _track("outer", "SIG", "F.Cu", (-1, 5), (5.8, 5)),
+        _track("elsewhere", "SIG", "In2.Cu", (12, 2), (12, 8)),
+        _track("other-layer", "SIG", "In1.Cu", (-1, 5), (5.8, 5)),
     ]
     assert tracks_in_islands(cases, [plane], []) == []
-    pad = Pad("p", "SIG", "J1 pad 1", 5.0, 2.0, frozenset({"In2.Cu"}), _square(4.5, 1.5, 5.5, 2.5))
-    track = Track("served", "SIG", "In2.Cu", (-1.0, 5.0), (5.8, 5.0))
+    pad = Pad("p", "SIG", "J1 pad 1", 5.0, 2.0, frozenset({"In2.Cu"}))
+    track = _track("served", "SIG", "In2.Cu", (-1, 5), (5.8, 5))
     assert tracks_in_islands([track], [plane], [pad]) == []
+
+
+def test_an_arc_track_is_judged_on_its_curve_not_a_chord() -> None:
+    island = Island("Z", "GND", "In1.Cu", _square(4, 4, 6, 6))
+    path = arc_points((-10.0, 0.0), (0.0, 10.0), (10.0, 0.0), 0.1)
+    assert tracks_in_islands([Track("arc", "SIG", "In1.Cu", path, 0.2)], [island], []) == []
+    near = Island("Z", "GND", "In1.Cu", _square(6.0, 6.0, 8.2, 8.2), [])
+    found = tracks_in_islands([Track("arc", "SIG", "In1.Cu", path, 0.2)], [near], [])
+    assert len(found) == 1
+    x, y = found[0].x, found[0].y
+    assert abs((x * x + y * y) ** 0.5 - 10.0) < 0.01  # the point is on the arc
+
+
+def test_a_long_track_is_sampled_all_the_way_to_its_end() -> None:
+    outline = [(98.5, -1), (101, -1), (101, 1), (98.5, 1), (98.5, 0.3), (100.4, 0.3),
+               (100.4, -0.3), (98.5, -0.3)]  # fmt: skip
+    island = Island("Z", "GND", "In1.Cu", outline, [], 0.2)
+    track = _track("long", "SIG", "In1.Cu", (0.0, 0.0), (100.0, 0.0))
+    assert len(tracks_in_islands([track], [island], [])) == 1
+
+
+def test_a_single_point_is_reported_as_such() -> None:
+    # One island whose two spokes face each other across the track at x=5 only:
+    # 0.1 mm wide fingers reaching in from a frame on the right.
+    ring = [(4.95, 0.35), (5.05, 0.35), (5.05, 2), (20, 2), (20, -2), (5.05, -2), (5.05, -0.35),
+            (4.95, -0.35), (4.95, -3), (21, -3), (21, 3), (4.95, 3)]  # fmt: skip
+    island = Island("Z", "GND", "In1.Cu", ring, [], 0.2)
+    found = tracks_in_islands([_track("t", "SIG", "In1.Cu", (0, 0), (5.2, 0))], [island], [])
+    assert len(found) == 1 and "one point only" in found[0].detail
