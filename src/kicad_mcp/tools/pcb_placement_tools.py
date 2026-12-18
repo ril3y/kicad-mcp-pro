@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -272,6 +273,10 @@ def register(mcp: FastMCP) -> None:
         tracks: bool = True,
         vias: bool = True,
         dry_run: bool = False,
+        keep_x1_mm: float | None = None,
+        keep_y1_mm: float | None = None,
+        keep_x2_mm: float | None = None,
+        keep_y2_mm: float | None = None,
     ) -> str:
         """Delete the tracks and vias of the named nets, to route them again.
 
@@ -290,6 +295,11 @@ def register(mcp: FastMCP) -> None:
             tracks: Delete tracks (arcs included).
             vias: Delete vias.
             dry_run: Report what would be deleted and delete nothing.
+            keep_x1_mm, keep_y1_mm, keep_x2_mm, keep_y2_mm: Give all four to keep what
+                lies wholly inside this box: a track when its centre line is wholly
+                inside, a via when its centre is inside. Everything else of those nets
+                is deleted (within the rectangle above, if one is given). Use it to
+                keep a finished escape and rip up the rest.
         """
         hint = _PERSISTENCE_HINT
         patterns = list(dict.fromkeys(name.strip() for name in nets if name.strip()))
@@ -301,20 +311,45 @@ def register(mcp: FastMCP) -> None:
         box: tuple[float, float, float, float] | None = None
         if x1_mm is not None and y1_mm is not None and x2_mm is not None and y2_mm is not None:
             box = (min(x1_mm, x2_mm), min(y1_mm, y2_mm), max(x1_mm, x2_mm), max(y1_mm, y2_mm))
+        keeps = (keep_x1_mm, keep_y1_mm, keep_x2_mm, keep_y2_mm)
+        if any(value is None for value in keeps) and any(value is not None for value in keeps):
+            return (
+                "Give all four of keep_x1_mm, keep_y1_mm, keep_x2_mm, keep_y2_mm for a keep "
+                "box, or none of them."
+            )
+        if any(value is not None and not math.isfinite(value) for value in (*corners, *keeps)):
+            return "Box corners must be finite numbers."
+        keep: tuple[float, float, float, float] | None = None
+        if (
+            keep_x1_mm is not None
+            and keep_y1_mm is not None
+            and keep_x2_mm is not None
+            and keep_y2_mm is not None
+        ):
+            keep = (
+                min(keep_x1_mm, keep_x2_mm),
+                min(keep_y1_mm, keep_y2_mm),
+                max(keep_x1_mm, keep_x2_mm),
+                max(keep_y1_mm, keep_y2_mm),
+            )
         board = get_board()
         pattern_of = net_name_matcher(
             patterns, (str(net.name) for net in cast(Iterable[Any], board.get_nets()))
         )
 
-        def via_inside(via: Any) -> bool:  # noqa: ANN401 - kipy Via
-            if box is None:
+        def via_inside(via: Any, area: tuple[float, float, float, float] | None) -> bool:  # noqa: ANN401
+            if area is None:
                 return True
             x, y = nm_to_mm(via.position.x), nm_to_mm(via.position.y)
-            return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+            return area[0] <= x <= area[2] and area[1] <= y <= area[3]
+
+        def within(item: Any, kind: int, area: tuple[float, float, float, float]) -> bool:  # noqa: ANN401
+            return _track_within_mm(item, *area) if kind == 0 else via_inside(item, area)
 
         doomed: dict[str, tuple[str, int]] = {}  # id -> (net, 0 track / 1 via)
         matched: set[str] = set()
         kept_outside = 0
+        kept_in_keep = 0
         for kind, wanted, items in (
             (0, tracks, board.get_tracks()),
             (1, vias, board.get_vias()),
@@ -325,11 +360,11 @@ def register(mcp: FastMCP) -> None:
                 if pattern is None:
                     continue
                 matched.add(pattern)
-                inside = (
-                    (box is None or _track_within_mm(item, *box)) if kind == 0 else via_inside(item)
-                )
-                if not inside:
+                if box is not None and not within(item, kind, box):
                     kept_outside += 1
+                    continue
+                if keep is not None and within(item, kind, keep):
+                    kept_in_keep += 1
                     continue
                 doomed[str(item.id.value)] = (net_name, kind)
 
@@ -379,6 +414,8 @@ def register(mcp: FastMCP) -> None:
             lines.append(
                 f"Kept {kept_outside} piece(s) of those nets not wholly inside the rectangle."
             )
+        if kept_in_keep:
+            lines.append(f"Kept {kept_in_keep} piece(s) of those nets wholly inside the keep box.")
         if missing:
             lines.append(f"No tracks or vias found for: {', '.join(missing)}.")
         if changed:

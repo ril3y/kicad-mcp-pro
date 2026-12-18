@@ -272,3 +272,43 @@ async def test_a_width_is_stated_to_the_router_only_when_one_was_chosen(
     seen["drawn"].clear()
     await call_tool_text(server, "pcb_route_connection", {**_ROUTE, "width_mm": 0.8})
     assert seen == {"planned": [0.8], "drawn": [0.8]}
+
+
+@pytest.mark.anyio
+async def test_a_keep_box_keeps_what_lies_wholly_inside(board: _Board) -> None:
+    server = build_server("full")
+    keep = {"keep_x1_mm": 25, "keep_y1_mm": 5, "keep_x2_mm": 5, "keep_y2_mm": 15}
+    planned = await call_tool_text(
+        server, "pcb_delete_net_copper", {"nets": ["48V_KEY_START"], **keep, "dry_run": True}
+    )
+    assert "Would delete 2 track(s) and 0 via(s)" in planned
+    assert "Kept 2 piece(s) of those nets wholly inside the keep box." in planned
+    assert board.removed == [] and "pcb_save" not in planned
+    done = await call_tool_text(
+        server, "pcb_delete_net_copper", {"nets": ["48V_KEY_START"], **keep}
+    )
+    assert "Deleted 2 track(s) and 0 via(s)" in done
+    assert set(board.removed) == {"t-key-far", "t-key-crossing"}  # the crossing one goes
+
+    half = await call_tool_text(
+        server, "pcb_delete_net_copper", {"nets": ["GND"], "keep_x1_mm": 0, "keep_y1_mm": 0}
+    )
+    assert "keep_x1_mm, keep_y1_mm, keep_x2_mm, keep_y2_mm" in half
+    bad = await call_tool_text(
+        server,
+        "pcb_delete_net_copper",
+        {"nets": ["GND"], **keep, "keep_x2_mm": float("nan")},
+    )
+    assert bad == "Box corners must be finite numbers."
+
+
+@pytest.mark.anyio
+async def test_a_keep_box_inside_a_rectangle(board: _Board) -> None:
+    server = build_server("full")
+    box = {"x1_mm": 0, "y1_mm": 0, "x2_mm": 1000, "y2_mm": 1000}
+    keep = {"keep_x1_mm": 25, "keep_y1_mm": 5, "keep_x2_mm": 5, "keep_y2_mm": 15}
+    done = await call_tool_text(
+        server, "pcb_delete_net_copper", {"nets": ["48V_KEY_START"], **box, **keep}
+    )
+    assert "Kept 2 piece(s) of those nets wholly inside the keep box." in done
+    assert set(board.removed) <= {"t-key-far", "t-key-crossing"}
