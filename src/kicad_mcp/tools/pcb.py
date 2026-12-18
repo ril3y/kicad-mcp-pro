@@ -2411,6 +2411,10 @@ def register(mcp: FastMCP) -> None:
 
     pcb_check_tools.register(mcp)
 
+    from . import pcb_diff_tools
+
+    pcb_diff_tools.register(mcp)
+
     from . import pcb_placement_tools
 
     pcb_placement_tools.register(mcp)
