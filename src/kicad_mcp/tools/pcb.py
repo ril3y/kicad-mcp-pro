@@ -686,6 +686,9 @@ def update_items_confirmed(
         response = board.client.send(command, UpdateItemsResponse)
     problems: list[str] = []
     states = [UPDATE_UNANSWERED] * len(items)
+    if response.status == ItemRequestStatus.IRS_UNKNOWN:
+        problems.append("KiCad gave no status for the request")
+        return states, problems
     if response.status != ItemRequestStatus.IRS_OK:
         # The whole request was turned down: nothing was applied.
         problems.append(f"request {ItemRequestStatus.Name(response.status)}")
@@ -693,18 +696,27 @@ def update_items_confirmed(
     results = list(response.updated_items)
     if len(results) != len(items):
         problems.append(f"KiCad answered for {len(results)} of {len(items)} item(s)")
-    # KiCad answers in the order of the request; check each answer names its item.
-    for index, result in enumerate(results[: len(items)]):
-        expected = items[index].proto
-        echoed = type(expected)()
-        if not result.item.Unpack(echoed) or echoed.id.value != expected.id.value:
-            problems.append(f"item {index + 1}: the answer is for another item")
+    position = {item.proto.id.value: index for index, item in enumerate(items)}
+    answers: dict[int, list[Any]] = {}
+    for result in results:
+        echoed = type(items[0].proto)()
+        index = position.get(echoed.id.value) if result.item.Unpack(echoed) else None
+        if index is None:
+            problems.append("an answer names no item that was sent")
             continue
-        if result.status.code == ItemStatusCode.ISC_OK:
+        answers.setdefault(index, []).append(result.status)
+    for index, statuses in answers.items():
+        if len(statuses) > 1:
+            problems.append(f"item {index + 1}: KiCad answered {len(statuses)} times")
+            continue
+        code = statuses[0].code
+        if code == ItemStatusCode.ISC_OK:
             states[index] = UPDATE_OK
+        elif code == ItemStatusCode.ISC_UNKNOWN:
+            problems.append(f"item {index + 1}: no status")
         else:
             states[index] = UPDATE_REFUSED
-            reason = result.status.error_message or ItemStatusCode.Name(result.status.code)
+            reason = statuses[0].error_message or ItemStatusCode.Name(code)
             problems.append(f"item {index + 1}: {reason}")
     return states, problems
 

@@ -351,7 +351,11 @@ def register(mcp: FastMCP) -> None:
             done = states.count(UPDATE_OK)
             unknown = states.count(UPDATE_UNANSWERED)
             if done == len(states):
-                return _PERSISTENCE_HINT
+                return (
+                    f"{_PERSISTENCE_HINT} KiCad also said: {'; '.join(problems)}."
+                    if problems
+                    else _PERSISTENCE_HINT
+                )
             if not done and not unknown:
                 raise ValueError(f"KiCad refused the update{why}")
             return (

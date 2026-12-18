@@ -144,15 +144,34 @@ _CHANGE_KEYS = ("x_mm", "angle", "layer", "hidden", "justify")
 _NM_LIMIT = (-(2**31) + 1, 2**31 - 1)  # KiCad holds board coordinates as int32 nm
 
 
-def _landed(want: dict[str, Any]) -> list[str]:
-    """Names of the changes asked for, as _differences names them."""
-    names = {"position": "position", "angle": "angle", "alignment": "justify"}
-    found = [label for key, label in names.items() if key in want]
+def _as_before(field: Any, want: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
+    """The field's current values for the changes in ``want``, in ``want``'s form."""
+    attributes = field.text.attributes
+    before: dict[str, Any] = {}
+    if "position" in want:
+        before["position"] = (field.text.position.x, field.text.position.y)
+    if "angle" in want:
+        before["angle"] = float(attributes.angle)
+    if "alignment" in want:
+        vertical = want["alignment"][1]
+        before["alignment"] = (
+            int(attributes.horizontal_alignment),
+            None if vertical is None else int(attributes.vertical_alignment),
+        )
     if "layer_id" in want:
-        found.append("layer")
+        before["layer_id"] = int(field.layer)
     if "hidden" in want:
-        found.append("hidden")
-    return found
+        before["hidden"] = not bool(field.visible)
+    return before
+
+
+_LABELS = {
+    "position": "position",
+    "angle": "angle",
+    "alignment": "justify",
+    "layer_id": "layer",
+    "hidden": "hidden",
+}
 
 
 def _checked_move(entry: Any) -> dict[str, Any]:  # noqa: ANN401 - caller-supplied JSON
@@ -576,6 +595,10 @@ def register(mcp: FastMCP) -> None:
             if key in asked:
                 problems.append(f"{where}: {ref} {key[1]} is named twice")
                 continue
+            # The field as it was, to tell "KiCad ignored it" from "KiCad changed it
+            # differently" afterwards. Taken from a copy so the edits below do not touch it.
+            original = Field(type(target.proto)())
+            original.proto.CopyFrom(target.proto)
             try:
                 if "x_mm" in want:
                     px, py = mm_to_nm(want["x_mm"]), mm_to_nm(want["y_mm"])
@@ -609,6 +632,11 @@ def register(mcp: FastMCP) -> None:
                 problems.append(f"{where}: {exc}")
                 continue
             touched[ref] = footprint
+            asked_now = {k: v for k, v in want.items() if k in _LABELS}
+            want["before"] = _as_before(original, asked_now)
+            want["noop"] = {
+                key for key in asked_now if not _differences(original, {key: asked_now[key]})
+            }
             asked[key] = want
         if problems:
             return "Nothing was changed. " + "; ".join(problems) + "."
@@ -659,19 +687,25 @@ def register(mcp: FastMCP) -> None:
             boxes = _field_boxes(now)
             line = f"- {ref} {_describe_field(now, boxes)}"
             differs = _differences(now, want)
-            landed = [key for key in _landed(want) if key not in differs]
-            if state[ref] == UPDATE_UNANSWERED and differs:
+            before = want["before"]
+            noop = want["noop"]  # asked-for values the field already had
+            unchanged_now = not _differences(now, before)
+            landed = [
+                _LABELS[key] for key in before if key not in noop and _LABELS[key] not in differs
+            ]
+            if differs and state[ref] == UPDATE_UNANSWERED and not unchanged_now:
                 unknown.append(
-                    f"{line} -- KiCad gave no answer; not as asked: {', '.join(differs)}"
+                    f"{line} -- KiCad gave no answer; differs from the request: "
+                    f"{', '.join(differs)}"
                 )
                 continue
-            if differs and not landed:
-                unchanged.append(f"{line} -- not as asked: {', '.join(differs)}")
+            if differs and unchanged_now:
+                why = "KiCad gave no answer" if state[ref] == UPDATE_UNANSWERED else "KiCad kept"
+                unchanged.append(f"{line} -- {why} the old values: {', '.join(differs)}")
                 continue
             if differs:
-                partly.append(
-                    f"{line} -- changed: {', '.join(landed)}; NOT as asked: {', '.join(differs)}"
-                )
+                as_asked = f"as asked: {', '.join(landed)}; " if landed else ""
+                partly.append(f"{line} -- {as_asked}differs from the request: {', '.join(differs)}")
                 continue
             if state[ref] == UPDATE_UNANSWERED:
                 line += " (KiCad gave no answer, but the board shows the change)"
@@ -691,7 +725,7 @@ def register(mcp: FastMCP) -> None:
             lines.append("Not known whether changed (look before saving or retrying):")
             lines.extend(unknown)
         if unchanged:
-            lines.append("Not changed:")
+            lines.append("Not changed (the board shows the old values):")
             lines.extend(unchanged)
         if said_line:
             lines.append(said_line)

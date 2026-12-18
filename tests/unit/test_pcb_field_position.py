@@ -54,6 +54,7 @@ class _Board:
         self.keep_angle = keep_angle  # a KiCad without the text angle fix
         self.refuse: set[str] = set()  # references KiCad answers ISC_NONEXISTENT for
         self.ignore_hidden = False  # KiCad says OK but keeps the field's visibility
+        self.clamp_x_nm: int | None = None  # KiCad says OK but stores this x instead
         self.drawn_angle: dict[str, float] = {}
         self.document = DocumentSpecifier()
         self.client = SimpleNamespace(send=self._send)
@@ -82,6 +83,8 @@ class _Board:
                     continue
                 if self.ignore_hidden:
                     proto.reference_field.visible = old.proto.reference_field.visible
+                if self.clamp_x_nm is not None:
+                    proto.reference_field.text.text.position.x_nm = self.clamp_x_nm
                 if not self.keep_angle:
                     self.drawn_angle[ref] = item.reference_field.text.attributes.angle
                 self.footprints[index] = FootprintInstance(proto)
@@ -285,7 +288,9 @@ async def test_set_field_position_reports_what_kicad_refused_or_ignored(
         },
     )
     assert "Fully updated 1 of 2 field(s)" in result
-    assert "Not changed:\n- C1 Reference: refused by KiCad" in result
+    assert (
+        "Not changed (the board shows the old values):\n- C1 Reference: refused by KiCad" in result
+    )
     assert "ISC_NONEXISTENT" in result
     assert 'R9 Reference "R9": at (1.000, 1.000) mm' in result
 
@@ -301,7 +306,7 @@ async def test_set_field_position_reports_what_kicad_refused_or_ignored(
         server, "pcb_set_field_position", {"reference": "R9", "hidden": True}
     )
     assert "Fully updated 0 of 1" in ignored and "R9 Reference" in ignored
-    assert "Not changed:" in ignored and "not as asked: hidden" in ignored
+    assert "Not changed" in ignored and "KiCad kept the old values: hidden" in ignored
 
     # Part of the change landed: it must not be reported as unchanged.
     both = await call_tool_text(
@@ -310,8 +315,32 @@ async def test_set_field_position_reports_what_kicad_refused_or_ignored(
         {"reference": "R9", "x_mm": 11, "y_mm": 22, "hidden": True},
     )
     assert "Changed, but not entirely as asked" in both
-    assert "changed: position; NOT as asked: hidden" in both
-    assert "Not changed:" not in both and "pcb_save()" in both
+    assert "as asked: position; differs from the request: hidden" in both
+    assert "Not changed" not in both and "pcb_save()" in both
+
+    # Asking for the position it already has, plus an ignored hide: nothing changed.
+    same = await call_tool_text(
+        server,
+        "pcb_set_field_position",
+        {"reference": "R9", "x_mm": 11, "y_mm": 22, "hidden": True},
+    )
+    assert "Not changed" in same and "KiCad kept the old values: hidden" in same
+    assert "pcb_save()" not in same
+
+
+@pytest.mark.anyio
+async def test_a_value_kicad_stored_differently_is_a_change(live: Any) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20))
+    board.clamp_x_nm = int(10.9 * _MM)
+    server = live(board)
+
+    result = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "x_mm": 11, "y_mm": 22}
+    )
+    assert "Changed, but not entirely as asked" in result
+    assert "at (10.900, 22.000) mm" in result
+    assert "differs from the request: position" in result
+    assert "Not changed" not in result and "pcb_save()" in result
 
 
 @pytest.mark.anyio
@@ -361,3 +390,30 @@ async def test_set_field_position_says_when_kicad_did_not_turn_the_text(live: An
     assert "angle 90" in result
     assert "does not match that angle for: R9 Reference" in result
     assert "box 8.500,18.500 - 11.500,19.500" in result  # the box as really drawn
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("damage", ["no_status", "twice", "request_unknown"])
+async def test_doubtful_answers_count_as_no_answer(live: Any, damage: str) -> None:  # noqa: ANN401
+    board = _Board(_footprint("R9", 10, 20))
+    real_send = board._send
+
+    def doubtful(command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        response = real_send(command, response_cls)
+        if damage == "no_status":
+            response.updated_items[0].status.code = ItemStatusCode.ISC_UNKNOWN
+        elif damage == "twice":
+            response.updated_items.add().CopyFrom(response.updated_items[0])
+        else:
+            response.status = ItemRequestStatus.IRS_UNKNOWN
+        return response
+
+    board.client.send = doubtful
+    server = live(board)
+
+    result = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "x_mm": 3, "y_mm": 4}
+    )
+    assert "refused" not in result
+    assert "KiCad gave no answer, but the board shows the change" in result
+    assert "KiCad said:" in result
