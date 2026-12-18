@@ -110,6 +110,7 @@ def messages() -> tuple[Any, ...]:
     optional(map_request, "track_width", 5, ".kiapi.common.types.Distance")
     scalar(map_request, "include_vias", 6, field.TYPE_BOOL)
     scalar(map_request, "ignore_tracks", 7, field.TYPE_BOOL)
+    optional(map_request, "area", 8, ".kiapi.common.types.Box2")
 
     map_layer = file.message_type.add(name="RoutingClearanceMapLayer")
     add(map_layer, "layer", 1, ".kiapi.board.types.BoardLayer", enum=True)
@@ -233,6 +234,10 @@ def layer_value(name: str) -> int:
     return int(board_types.BoardLayer.Value("BL_" + name.replace(".", "_")))
 
 
+class AreaNotSupportedError(RuntimeError):
+    """The running KiCad's clearance map has no ``area`` (a build before it was added)."""
+
+
 def clearance_map(
     net_name: str,
     layers: list[str],
@@ -241,9 +246,16 @@ def clearance_map(
     width_mm: float = 0.0,
     include_vias: bool = True,
     ignore_tracks: bool = False,
+    area: tuple[float, float, float, float] | None = None,
     client: MasterKiCadClient | None = None,
 ) -> dict[str, Any]:
     """Ask KiCad where a track (and a via) of ``net_name`` may be placed.
+
+    ``area`` is ``(x, y, width, height)`` in mm: only that part of the board is
+    mapped, on a grid that starts at ``(x, y)``, so a small area with a fine cell
+    tests exact points. Without it the whole board is mapped from its outline's
+    corner. A KiCad build older than the ``area`` field ignores it; the answer's
+    ``area_used`` says whether the map is the one asked for.
 
     Returns ``origin`` (x, y of the first cell, mm), ``cell`` (mm), ``columns``,
     ``rows``, ``blocked`` (layer name to bytes, one per cell, row by row, 1 = not
@@ -264,6 +276,9 @@ def clearance_map(
         request.track_width.value_nm = _nm(width_mm)
     request.include_vias = include_vias
     request.ignore_tracks = ignore_tracks
+    if area is not None:
+        request.area.position.x_nm, request.area.position.y_nm = _nm(area[0]), _nm(area[1])
+        request.area.size.x_nm, request.area.size.y_nm = _nm(area[2]), _nm(area[3])
     # KiCad refuses a grid of more than four million cells (a 100 x 100 mm board at
     # 0.05 mm). Double the cell until it fits; the answer's ``cell`` is the one used.
     for _ in range(4):
@@ -273,6 +288,12 @@ def clearance_map(
         except Exception as exc:  # noqa: BLE001 - only the too-large refusal is retried
             if "four million cells" not in str(exc):
                 raise
+            if area is not None:
+                # A KiCad without the area field mapped the whole board at the fine
+                # cell meant for the area: say so and let the caller go on without it.
+                raise AreaNotSupportedError(
+                    "this KiCad build does not map a part of the board"
+                ) from exc
             request.cell.value_nm *= 2
     else:
         response = client.send(request, response_cls)
@@ -285,6 +306,8 @@ def clearance_map(
             name: bytes(layer.blocked) for name, layer in zip(layers, response.layers, strict=True)
         },
         "via_blocked": bytes(response.via_blocked),
+        "area_used": area is not None
+        and (response.origin.x_nm, response.origin.y_nm) == (_nm(area[0]), _nm(area[1])),
         "track_width": response.track_width.value_nm / 1e6,
         "via_diameter": response.via_diameter.value_nm / 1e6,
         "via_drill": response.via_drill.value_nm / 1e6,

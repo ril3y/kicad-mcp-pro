@@ -129,3 +129,86 @@ async def test_without_vias_the_stubs_are_as_before(
     assert "Escaped 4 pin(s)" in done and "via" not in done
     assert [type(item) for item in board.created] == [Track] * 4
     assert {_x(item) for item in board.created} == {55.05}
+
+
+class _Lazy:
+    """A blocked-map that works each cell out when asked (stands in for bytes)."""
+
+    def __init__(self, test: Any, origin: tuple[float, float], cell: float, columns: int) -> None:  # noqa: ANN401
+        self.test, self.origin, self.cell, self.columns = test, origin, cell, columns
+
+    def __getitem__(self, index: int) -> int:
+        row, column = divmod(index, self.columns)
+        return int(self.test(self.origin[0] + column * self.cell, self.origin[1] + row * self.cell))
+
+
+def _tight_map(monkeypatch: pytest.MonkeyPatch, *, area_supported: bool) -> list[Any]:
+    """A neighbour's via 0.5 mm to each side of pin 1's line, where a track needs its
+    centre 0.48 mm away: it fits by 0.02 mm, on the pin's exact line only."""
+    obstacles = [(55.0, 49.035 - 0.5), (55.0, 49.035 + 0.5)]
+    areas: list[Any] = []
+
+    def too_close(x: float, y: float) -> bool:
+        return any(((x - ox) ** 2 + (y - oy) ** 2) ** 0.5 < 0.48 for ox, oy in obstacles)
+
+    def clearance_map(net: str, layers: list[str], **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        from kicad_mcp.ipc.route import AreaNotSupportedError
+
+        area = kwargs.get("area")
+        areas.append(area)
+        if area is not None and not area_supported:
+            raise AreaNotSupportedError("no area")
+        origin = (area[0], area[1]) if area else (0.0, 0.0)
+        cell = kwargs["cell_mm"] if area else 0.1
+        columns = rows = int(round((area[2] if area else 120.0) / cell)) + 1
+        return {
+            "origin": origin,
+            "cell": cell,
+            "columns": columns,
+            "rows": rows,
+            "blocked": {"F_Cu": _Lazy(too_close, origin, cell, columns)},
+            "via_blocked": _Lazy(lambda x, y: True, origin, cell, columns),
+            "track_width": 0.2,
+            "via_diameter": 0.46,
+            "via_drill": 0.2,
+        }
+
+    monkeypatch.setattr("kicad_mcp.ipc.route.clearance_map", clearance_map)
+    return areas
+
+
+@pytest.fixture
+def off_grid_pin(board: _Board, monkeypatch: pytest.MonkeyPatch) -> _Board:
+    """One pin whose centre is 0.035 mm off a 0.1 mm grid, as on golfcart's U2."""
+    pads = [(_pad("1", "N1", 53.5, 49.035), "U2")]
+    monkeypatch.setattr("kicad_mcp.tools.pcb_route_tools._iter_board_pads_with_refs", lambda: pads)
+    return board
+
+
+@pytest.mark.anyio
+async def test_a_stub_that_only_just_fits_is_drawn_on_the_pins_own_grid(
+    off_grid_pin: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    areas = _tight_map(monkeypatch, area_supported=True)
+    server = build_server("full")
+    done = await call_tool_text(server, "pcb_escape_pins", {"references": ["U2"]})
+    assert "Escaped 1 pin(s)" in done and "No room" not in done and "cannot map" not in done
+    # The map is a square around the pin whose grid passes through the pin's centre.
+    x, y, width, height = areas[0]
+    assert width == height and ((53.5 - x) / 0.025) == pytest.approx(round((53.5 - x) / 0.025))
+    assert ((49.035 - y) / 0.025) == pytest.approx(round((49.035 - y) / 0.025))
+    assert [_x(item) for item in off_grid_pin.created] == [55.05]
+
+
+@pytest.mark.anyio
+async def test_an_older_kicad_falls_back_to_the_board_grid_and_says_so(
+    off_grid_pin: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    areas = _tight_map(monkeypatch, area_supported=False)
+    server = build_server("full")
+    done = await call_tool_text(server, "pcb_escape_pins", {"references": ["U2"]})
+    assert areas[0] is not None and areas[1] is None
+    assert "cannot map a part of the board" in done
+    # On the 0.1 mm board grid the stub is tested 0.035 mm to the side and refused
+    # where it passes the neighbours: this is what golfcart saw.
+    assert "No room straight out for: U2.1." in done or _x(off_grid_pin.created[0]) < 55.05

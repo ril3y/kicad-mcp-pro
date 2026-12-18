@@ -32,6 +32,9 @@ from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re
 # Used when KiCad has no track width for a net: KiCad's own default for a net class.
 _FALLBACK_TRACK_WIDTH_MM = 0.2
 
+# Grid pitch of the small clearance map asked for around one pin.
+_PIN_MAP_CELL_MM = 0.025
+
 
 def register(mcp: FastMCP) -> None:
     """Register the PCB routing tools."""
@@ -620,7 +623,9 @@ def register(mcp: FastMCP) -> None:
             references: Parts to escape, e.g. ["U2", "U5"].
             length_mm: Stub length beyond the pad.
             skip_nets: Nets to leave alone (plane nets already fanned out, for example).
-            cell_mm: Grid pitch of the map the stubs are checked on.
+            cell_mm: Grid pitch of the whole-board map, used only with a KiCad build
+                that cannot map a part of the board. Otherwise each pin is checked
+                on a 0.025 mm grid of its own, lined up with the pin.
             vias: End each stub in a through via of the net's via size, so the pin can
                 be reached from the other side whatever is routed later. The vias are
                 staggered in two rows (every second pin of a side one via pitch further
@@ -629,7 +634,7 @@ def register(mcp: FastMCP) -> None:
                 gets the plain stub and is named in the answer.
         """
         hint = _PERSISTENCE_HINT
-        from ..ipc.route import clearance_map
+        from ..ipc.route import AreaNotSupportedError, clearance_map
 
         board = get_board()
         wanted = set(references)
@@ -650,6 +655,7 @@ def register(mcp: FastMCP) -> None:
             for track in cast(Iterable[Any], board.get_tracks())
         ]
         made = skipped = with_via = 0
+        fine_maps = True
         blocked: list[str] = []
         no_via: list[str] = []
         # Which of the two via rows a pin gets: every second pin along its side.
@@ -698,7 +704,24 @@ def register(mcp: FastMCP) -> None:
             else:
                 ux, uy, half = 0.0, (1.0 if dy > 0 else -1.0), max(sx, sy) / 2
             # Asked for again for each pin: it then knows the stubs and vias just added.
-            grid = clearance_map(net_name, ["F_Cu"], cell_mm=cell_mm, include_vias=vias)
+            # A small map lined up with the pin tests the stub's own line; the
+            # whole-board map tests points up to half a cell to the side, which
+            # refuses stubs that pass a neighbour's via with little to spare.
+            grid = None
+            if fine_maps:
+                span = round((half + length_mm + 3.0) / _PIN_MAP_CELL_MM) * _PIN_MAP_CELL_MM
+                try:
+                    grid = clearance_map(
+                        net_name,
+                        ["F_Cu"],
+                        cell_mm=_PIN_MAP_CELL_MM,
+                        include_vias=vias,
+                        area=(px - span, py - span, 2 * span, 2 * span),
+                    )
+                except AreaNotSupportedError:
+                    fine_maps = False
+            if grid is None:
+                grid = clearance_map(net_name, ["F_Cu"], cell_mm=cell_mm, include_vias=vias)
             cell = grid["cell"]
             origin_x, origin_y = grid["origin"]
             layer = grid["blocked"]["F_Cu"]
@@ -770,6 +793,12 @@ def register(mcp: FastMCP) -> None:
             lines.append(f"No room for a via (plain stub only): {', '.join(no_via)}.")
         if blocked:
             lines.append(f"No room straight out for: {', '.join(blocked)}.")
+        if not fine_maps:
+            lines.append(
+                "This KiCad build cannot map a part of the board, so the stubs were checked "
+                f"on the whole-board grid ({cell_mm} mm or coarser): a stub that only just "
+                "fits may have been refused."
+            )
         lines.append(hint)
         return "\n".join(lines)
 
