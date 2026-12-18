@@ -8,8 +8,11 @@ from typing import Any, cast
 
 from kipy.board_types import (
     BoardItem,
+    Field,
 )
 from kipy.geometry import Vector2
+from kipy.proto.board.board_types_pb2 import BoardLayer
+from kipy.proto.common.types.enums_pb2 import HorizontalAlignment, VerticalAlignment
 from mcp.server.fastmcp import FastMCP
 
 from ..config import get_config
@@ -19,9 +22,108 @@ from ..connection import (
 from ..connection import (
     board_transaction,
     get_board,
+    get_kicad,
 )
 from ..models.common import _FootprintLike
+from ..utils.layers import resolve_layer
+from ..utils.units import mm_to_nm, nm_to_mm
+from .metadata import requires_kicad_running
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
+
+_STANDARD_FIELDS = ("Reference", "Value", "Datasheet", "Description")
+
+
+def _footprint_fields(footprint: Any) -> list[Any]:  # noqa: ANN401 - kipy FootprintInstance
+    """The footprint's four standard fields, then its user fields."""
+    fields = [
+        footprint.reference_field,
+        footprint.value_field,
+        footprint.datasheet_field,
+        footprint.description_field,
+    ]
+    fields.extend(item for item in footprint.definition.items if isinstance(item, Field))
+    return fields
+
+
+def _field_name(field: Any) -> str:  # noqa: ANN401 - kipy Field
+    """A field's name; KiCad leaves it empty on some standard fields."""
+    name = str(field.name or "")
+    if name:
+        return name
+    index = int(getattr(field, "field_id", 0) or 0)
+    return {1: "Reference", 2: "Value", 4: "Datasheet", 5: "Description"}.get(index, "")
+
+
+def _parse_justify(text: str) -> tuple[int, int | None]:
+    words = text.casefold().split()
+    horizontal = {
+        "left": HorizontalAlignment.HA_LEFT,
+        "center": HorizontalAlignment.HA_CENTER,
+        "centre": HorizontalAlignment.HA_CENTER,
+        "right": HorizontalAlignment.HA_RIGHT,
+    }
+    vertical = {
+        "top": VerticalAlignment.VA_TOP,
+        "center": VerticalAlignment.VA_CENTER,
+        "centre": VerticalAlignment.VA_CENTER,
+        "bottom": VerticalAlignment.VA_BOTTOM,
+    }
+    if not 1 <= len(words) <= 2 or words[0] not in horizontal:
+        raise ValueError(f"justify '{text}': start with left, right or center")
+    if len(words) == 2 and words[1] not in vertical:
+        raise ValueError(f"justify '{text}': the second word is top, bottom or center")
+    return int(horizontal[words[0]]), int(vertical[words[1]]) if len(words) == 2 else None
+
+
+def _field_boxes(field: Any) -> tuple[Any, Any]:  # noqa: ANN401 - kipy Field, Box2
+    """The box KiCad draws the field in, and the box its stated angle would give.
+
+    The first is measured on the board item; the second is worked out from the
+    field's own values. They differ when KiCad took a value in name only (builds
+    before the footprint text angle fix do that with ``angle``).
+    """
+    drawn = expected = None
+    try:
+        drawn = get_board().get_item_bounding_box(field.text)
+    except Exception:  # noqa: BLE001 - fall back to the other box
+        drawn = None
+    try:
+        expected = get_kicad().get_text_extents(field.text.as_text())
+    except Exception:  # noqa: BLE001
+        expected = None
+    return drawn, expected
+
+
+def _angle_not_applied(drawn: Any, expected: Any) -> bool:  # noqa: ANN401 - kipy Box2
+    if drawn is None or expected is None:
+        return False
+    return bool(
+        abs(drawn.size.x - expected.size.x) > 20_000 or abs(drawn.size.y - expected.size.y) > 20_000
+    )
+
+
+def _describe_field(field: Any, boxes: tuple[Any, Any] | None = None) -> str:  # noqa: ANN401
+    """One line for a field: text, position, angle, size, layer and drawn box."""
+    text = field.text
+    attributes = text.attributes
+    try:
+        layer = BoardLayer.Name(field.layer).removeprefix("BL_").replace("_", ".")
+    except ValueError:
+        layer = str(field.layer)
+    drawn, expected = boxes if boxes is not None else _field_boxes(field)
+    box = drawn if drawn is not None else expected
+    if box is None:
+        where = "box unknown"
+    else:
+        x1, y1 = nm_to_mm(box.pos.x), nm_to_mm(box.pos.y)
+        x2, y2 = x1 + nm_to_mm(box.size.x), y1 + nm_to_mm(box.size.y)
+        where = f"box {x1:.3f},{y1:.3f} - {x2:.3f},{y2:.3f}"
+    return (
+        f'{_field_name(field)} "{text.value}": at ({nm_to_mm(text.position.x):.3f}, '
+        f"{nm_to_mm(text.position.y):.3f}) mm, angle {attributes.angle:g}, "
+        f"size {nm_to_mm(attributes.size.y):g} mm, layer {layer}, {where}"
+        f"{'' if field.visible else ', hidden'}"
+    )
 
 
 def register(mcp: FastMCP) -> None:
@@ -235,6 +337,217 @@ def register(mcp: FastMCP) -> None:
             f"{'shown' if show_values else 'hidden'}, references {reference_size_mm:g} mm "
             f"with a {reference_thickness_mm:g} mm line. {_PERSISTENCE_HINT}"
         )
+
+    @mcp.tool()
+    @requires_kicad_running
+    def pcb_get_footprint_text(
+        references: list[str] | None = None, include_hidden: bool = False
+    ) -> str:
+        """List the text fields of footprints: where each is drawn and the box it covers.
+
+        One line per field: its text, position (mm, board coordinates), angle, size,
+        layer, and the bounding box of the drawn text as x1,y1 - x2,y2. Use the boxes
+        to find references that sit on pads or on each other, then move them with
+        pcb_set_field_position.
+
+        Args:
+            references: Limit the list to these reference designators.
+            include_hidden: Also list hidden fields (Value is hidden on most boards).
+        """
+        wanted = {ref.strip() for ref in references} if references else None
+        lines: list[str] = []
+        shown = 0
+        for footprint in cast(Iterable[Any], get_board().get_footprints()):
+            reference = str(footprint.reference_field.text.value)
+            if wanted is not None and reference not in wanted:
+                continue
+            fields = [
+                field for field in _footprint_fields(footprint) if include_hidden or field.visible
+            ]
+            if not fields:
+                continue
+            shown += 1
+            lines.append(
+                f"{reference} at ({nm_to_mm(footprint.position.x):.3f}, "
+                f"{nm_to_mm(footprint.position.y):.3f}) mm, "
+                f"rotation {footprint.orientation.degrees:g}:"
+            )
+            lines.extend(f"  {_describe_field(field)}" for field in fields)
+        if not shown:
+            return "No footprints with text to list."
+        return "\n".join(lines)
+
+    @mcp.tool()
+    @requires_kicad_running
+    def pcb_set_field_position(
+        reference: str = "",
+        field: str = "Reference",
+        x_mm: float | None = None,
+        y_mm: float | None = None,
+        angle: float | None = None,
+        relative: bool = False,
+        layer: str | None = None,
+        hidden: bool | None = None,
+        justify: str | None = None,
+        moves: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Move, rotate, justify, hide or re-layer a text field of a footprint, over IPC.
+
+        Only the text moves: the footprint and its pads stay where they are. Answers
+        with each field's new position and the box its text covers (x1,y1 - x2,y2, mm),
+        so overlaps can be checked without a DRC run. Nothing is saved until pcb_save().
+
+        Args:
+            reference: Reference designator of the footprint, e.g. "R9".
+            field: "Reference", "Value", "Datasheet", "Description" or a user field
+                name; case is ignored.
+            x_mm: Where the text is drawn, in board coordinates (mm). Give with y_mm.
+            y_mm: See x_mm.
+            angle: Angle of the text in degrees, in the board's frame (0 reads left to
+                right whatever the footprint's rotation). KiCad draws text that would
+                be upside down the right way up, unless the field has that turned off.
+            relative: x_mm/y_mm are offsets from the footprint's origin instead, along
+                the board's axes (not turned with the footprint).
+            layer: Layer for the text, e.g. "F.SilkS", "F.Fab", "B.SilkS".
+            hidden: True hides the field, False shows it.
+            justify: "left", "right" or "center", optionally followed by "top",
+                "bottom" or "center", e.g. "left bottom".
+            moves: Change many fields in one call: a list of objects with the same
+                keys as the arguments above ("reference" is required in each). When
+                given, the other arguments are not used. Nothing is changed if any
+                entry is wrong.
+        """
+        entries = (
+            moves
+            if moves
+            else [
+                {
+                    "reference": reference,
+                    "field": field,
+                    "x_mm": x_mm,
+                    "y_mm": y_mm,
+                    "angle": angle,
+                    "relative": relative,
+                    "layer": layer,
+                    "hidden": hidden,
+                    "justify": justify,
+                }
+            ]
+        )
+        known = {
+            "reference", "field", "x_mm", "y_mm", "angle", "relative", "layer", "hidden", "justify"
+        }  # fmt: skip
+        footprints: dict[str, Any] = {}
+        repeated: set[str] = set()
+        for footprint in cast(Iterable[Any], get_board().get_footprints()):
+            ref = str(footprint.reference_field.text.value)
+            if ref in footprints:
+                repeated.add(ref)
+            footprints[ref] = footprint
+        problems: list[str] = []
+        touched: dict[str, Any] = {}
+        changed: list[tuple[str, str]] = []
+        turned: set[tuple[str, str]] = set()
+        stale: list[str] = []
+        for number, entry in enumerate(entries, start=1):
+            where = f"moves[{number}]" if moves else "the request"
+            if not isinstance(entry, dict) or set(entry) - known:
+                extra = ", ".join(sorted(set(entry) - known)) if isinstance(entry, dict) else ""
+                problems.append(
+                    f"{where}: unknown key(s) {extra}" if extra else f"{where}: not an object"
+                )
+                continue
+            ref = str(entry.get("reference") or "").strip()
+            name = str(entry.get("field") or "Reference").strip()
+            if ref in repeated:
+                problems.append(f"{where}: more than one footprint is called '{ref}'")
+                continue
+            footprint = footprints.get(ref)
+            if footprint is None:
+                problems.append(f"{where}: no footprint '{ref}'")
+                continue
+            target = next(
+                (
+                    candidate
+                    for candidate in _footprint_fields(footprint)
+                    if _field_name(candidate).casefold() == name.casefold()
+                ),
+                None,
+            )
+            if target is None:
+                names = ", ".join(_field_name(item) for item in _footprint_fields(footprint))
+                problems.append(f"{where}: {ref} has no field '{name}' (it has {names})")
+                continue
+            x, y = entry.get("x_mm"), entry.get("y_mm")
+            if (x is None) != (y is None):
+                problems.append(f"{where}: give x_mm and y_mm together")
+                continue
+            try:
+                if x is not None and y is not None:
+                    px, py = mm_to_nm(float(x)), mm_to_nm(float(y))
+                    if entry.get("relative"):
+                        px, py = px + footprint.position.x, py + footprint.position.y
+                    target.text.position = Vector2.from_xy(px, py)
+                attributes = target.text.attributes
+                if entry.get("angle") is not None:
+                    attributes.angle = float(entry["angle"]) % 360
+                    turned.add((ref, _field_name(target)))
+                if entry.get("justify"):
+                    horizontal, vertical = _parse_justify(str(entry["justify"]))
+                    attributes.horizontal_alignment = horizontal
+                    if vertical is not None:
+                        attributes.vertical_alignment = vertical
+                if entry.get("layer"):
+                    target.layer = resolve_layer(str(entry["layer"]))
+                    target.text.layer = target.layer
+                if entry.get("hidden") is not None:
+                    target.visible = not bool(entry["hidden"])
+            except (TypeError, ValueError) as exc:
+                problems.append(f"{where}: {exc}")
+                continue
+            touched[ref] = footprint
+            changed.append((ref, _field_name(target)))
+        if problems:
+            return "Nothing was changed. " + "; ".join(problems) + "."
+        if not changed:
+            return "No fields were named."
+        with board_transaction() as board:
+            board.update_items(list(touched.values()))
+        # Read the fields back: KiCad may clamp or refuse a value.
+        after = {
+            str(footprint.reference_field.text.value): footprint
+            for footprint in cast(Iterable[Any], get_board().get_footprints())
+            if str(footprint.reference_field.text.value) in touched
+        }
+        lines = [f"Updated {len(changed)} field(s) on {len(touched)} footprint(s):"]
+        for ref, name in changed:
+            now = (
+                next(
+                    (
+                        candidate
+                        for candidate in _footprint_fields(after[ref])
+                        if _field_name(candidate) == name
+                    ),
+                    None,
+                )
+                if ref in after
+                else None
+            )
+            if now is None:
+                lines.append(f"- {ref} {name}: not found afterwards")
+                continue
+            boxes = _field_boxes(now)
+            lines.append(f"- {ref} {_describe_field(now, boxes)}")
+            if (ref, name) in turned and _angle_not_applied(*boxes):
+                stale.append(f"{ref} {name}")
+        if stale:
+            lines.append(
+                "KiCad reports the new angle but still draws and saves the old one for: "
+                f"{', '.join(stale)}. This KiCad build lacks the footprint text angle fix; "
+                "the positions were applied."
+            )
+        lines.append(_PERSISTENCE_HINT)
+        return "\n".join(lines)
 
     @mcp.tool()
     def pcb_save() -> str:

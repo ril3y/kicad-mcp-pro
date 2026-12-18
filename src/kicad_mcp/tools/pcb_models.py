@@ -23,6 +23,7 @@ from ..connection import KiCadConnectionError, board_transaction, get_board
 from ..utils import model_paths
 from ..utils.files import write_atomic
 from .metadata import headless_compatible
+from .pcb import _footprint_file
 
 logger = structlog.get_logger(__name__)
 
@@ -134,11 +135,22 @@ def _apply_live(
     footprints: list[Any],
     changes: dict[tuple[int, int], str],
     add: dict[int, str],
+    transforms: dict[tuple[int, int], model_paths.Transform] | None = None,
 ) -> int:
     """Set the paths on the open board; return how many footprints KiCad took back."""
     from kipy.board_types import Footprint3DModel
     from kipy.geometry import Vector3D
 
+    def place(model: Any, transform: model_paths.Transform) -> None:  # noqa: ANN401
+        # KiCad gives and takes these as plain mm, degrees and factors.
+        if "offset" in transform:
+            model.offset = Vector3D.from_xyz(*transform["offset"])
+        if "rotate" in transform:
+            model.rotation = Vector3D.from_xyz(*transform["rotate"])
+        if "scale" in transform:
+            model.scale = Vector3D.from_xyz(*transform["scale"])
+
+    transforms = dict(transforms or {})
     touched: dict[int, Any] = {}
     for (ordinal, index), path in changes.items():
         footprint = footprints[ordinal]
@@ -151,7 +163,12 @@ def _apply_live(
         model.visible = True
         model.opacity = 1.0
         model.scale = Vector3D.from_xyz(1.0, 1.0, 1.0)
+        place(model, transforms.pop((ordinal, len(footprint.definition.models)), {}))
         footprint.definition.add_item(model)
+        touched[ordinal] = footprint
+    for (ordinal, index), transform in transforms.items():
+        footprint = footprints[ordinal]
+        place(footprint.definition.models[index], transform)
         touched[ordinal] = footprint
     with board_transaction() as live:
         returned = live.update_items(list(touched.values()))
@@ -319,11 +336,17 @@ def register(mcp: FastMCP) -> None:
         footprints: list[Any],
         changes: dict[tuple[int, int], str],
         add: dict[int, str],
+        transforms: dict[tuple[int, int], model_paths.Transform] | None = None,
     ) -> str:
         """Apply the changes to the open board or to the file; describe the result."""
+        transforms = transforms or {}
         if board is not None:
-            confirmed = _apply_live(board, footprints, changes, add)
-            wanted = len({ordinal for ordinal, _i in changes} | set(add))
+            confirmed = _apply_live(board, footprints, changes, add, transforms)
+            wanted = len(
+                {ordinal for ordinal, _i in changes}
+                | set(add)
+                | {ordinal for ordinal, _i in transforms}
+            )
             if confirmed != wanted:
                 return (
                     f"KiCad confirmed {confirmed} of {wanted} footprint update(s); check "
@@ -332,7 +355,10 @@ def register(mcp: FastMCP) -> None:
             return _PERSISTENCE_HINT
         if text is None:
             raise ValueError("the board file was not read")
-        write_atomic(path, model_paths.rewrite_board_models(text, changes, add=add))
+        write_atomic(
+            path,
+            model_paths.rewrite_board_models(text, changes, add=add, transforms=transforms),
+        )
         return (
             "The board file was changed. If it is open in KiCad, reload it there before "
             "editing, or KiCad's next save will undo this."
@@ -438,26 +464,53 @@ def register(mcp: FastMCP) -> None:
     @headless_compatible
     def pcb_set_footprint_model(
         reference: str,
-        path: str,
+        path: str = "",
         index: int = 0,
         pcb_path: str = "",
+        offset_mm: list[float] | None = None,
+        rotation_deg: list[float] | None = None,
+        scale: list[float] | None = None,
+        from_library: bool = False,
     ) -> str:
-        """Set the 3D model path of one footprint on a board.
+        """Set the 3D model of one footprint on a board: its path and where it sits.
 
-        Replaces the footprint's model at ``index`` (its first model by default). If the
-        footprint has exactly ``index`` models, one is added with no offset, rotation or
-        scaling. Works on the board open in KiCad when it is the one asked for (save with
-        pcb_save()), otherwise on the file. Says whether the new path is found on this
-        machine.
+        Changes the footprint's model at ``index`` (its first model by default); what
+        is not given is kept. If the footprint has exactly ``index`` models, one is
+        added (``path`` is then needed) with no offset or rotation and a scale of 1
+        unless given. Works on the board open in KiCad when it is the one asked for
+        (save with pcb_save()), otherwise on the file. Says whether the path is found
+        on this machine.
 
         Args:
             reference: Reference designator, e.g. "U3".
             path: New model path, e.g. "${KIPRJMOD}/libs/models.3dshapes/U3.step".
+                Empty keeps the current path.
             index: Which of the footprint's models to set (0 = first).
             pcb_path: Board file in the project; default the project's board.
+            offset_mm: [x, y, z] offset of the model from the footprint's origin, mm.
+            rotation_deg: [x, y, z] rotation of the model, degrees.
+            scale: [x, y, z] scale factors (1 = the model's own size).
+            from_library: Take the path, offset, rotation and scale from the model at
+                the same index of the footprint's library footprint (like "Update
+                footprint from library", for the model only). Anything given above
+                is used instead of the library's value.
         """
-        if not path.strip():
-            return "path must not be empty."
+        transform: model_paths.Transform = {}
+        for name, key, values in (
+            ("offset_mm", "offset", offset_mm),
+            ("rotation_deg", "rotate", rotation_deg),
+            ("scale", "scale", scale),
+        ):
+            if values is None:
+                continue
+            if len(values) != 3:
+                return f"3D model not changed: {name} needs three numbers, [x, y, z]."
+            transform[key] = (float(values[0]), float(values[1]), float(values[2]))
+        if "scale" in transform and 0 in transform["scale"]:
+            return "3D model not changed: a scale of 0 would hide the model."
+        path = path.strip()
+        if not path and not transform and not from_library:
+            return "Give a path, offset_mm, rotation_deg, scale or from_library."
         try:
             loaded = load(pcb_path)
         except (OSError, ValueError) as exc:
@@ -473,23 +526,75 @@ def register(mcp: FastMCP) -> None:
             )
         ordinal = positions[0]
         own = [m for m in models if m.footprint == ordinal]
+        source = ""
+        if from_library:
+            if board is not None:
+                lib_id = loaded.footprints[ordinal].definition.id
+                library, name = str(lib_id.library), str(lib_id.name)
+            else:
+                ids = model_paths.footprint_lib_ids(loaded.text or "")
+                library, _, name = ids[ordinal].partition(":")
+            if not library or not name:
+                return f"3D model not changed: {reference} names no library footprint."
+            lib_file = _footprint_file(library, name)
+            if not lib_file.is_file():
+                return (
+                    f"3D model not changed: the library footprint {library}:{name} was not "
+                    f"found (looked for {lib_file})."
+                )
+            try:
+                lib_models = model_paths.footprint_models(lib_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return f"3D model not changed: {lib_file.name} could not be read: {exc}"
+            if not 0 <= index < len(lib_models):
+                return (
+                    f"3D model not changed: {library}:{name} has {len(lib_models)} model(s), "
+                    f"none at index {index}."
+                )
+            lib_path, lib_transform = lib_models[index]
+            path = path or lib_path
+            placed: model_paths.Transform = {
+                "offset": (0, 0, 0),
+                "scale": (1, 1, 1),
+                "rotate": (0, 0, 0),
+            }
+            placed.update(lib_transform)
+            placed.update(transform)
+            transform = placed
+            source = f" from {library}:{name}"
         changes: dict[tuple[int, int], str] = {}
         add: dict[int, str] = {}
         if 0 <= index < len(own):
-            if own[index].path == path:
+            done: list[str] = []
+            if path and own[index].path != path:
+                changes[(ordinal, index)] = path
+                done.append(f"path set to {path} (was {own[index].path})")
+            elif not transform:
                 return f"{reference} model {index} is already {path}."
-            changes[(ordinal, index)] = path
-            action = f"replaced {own[index].path}"
+            path = path or own[index].path
         elif index == len(own):
+            if not path:
+                return (
+                    f"3D model not changed: {reference} has no model {index}; give a path "
+                    "to add one."
+                )
             add[ordinal] = path
-            action = "added it"
+            done = [f"added {path}"]
         else:
             return (
                 f"3D model not changed: {reference} has {len(own)} model(s); index must be "
                 f"0-{len(own)}."
             )
+        labels = {"offset": "offset {} mm", "rotate": "rotation {} deg", "scale": "scale {}"}
+        for key in model_paths.TRANSFORM_KEYS:
+            if key in transform:
+                x, y, z = transform[key]
+                done.append(labels[key].format(f"({x:g}, {y:g}, {z:g})"))
+        transforms = {(ordinal, index): transform} if transform else {}
         try:
-            note = finish(board, board_file, loaded.text, loaded.footprints, changes, add)
+            note = finish(
+                board, board_file, loaded.text, loaded.footprints, changes, add, transforms
+            )
         except (OSError, ValueError) as exc:
             return f"3D model not changed: {exc}"
         cli = get_config().kicad_cli
@@ -505,8 +610,8 @@ def register(mcp: FastMCP) -> None:
         else:
             status = "NOT found on this machine"
         return (
-            f"{reference} on {where(board, board_file)}: model {index} set to {path} "
-            f"({action}); {status}. {note}"
+            f"{reference} on {where(board, board_file)}: model {index}{source}: "
+            f"{'; '.join(done)}. The model file is {status}. {note}"
         )
 
 

@@ -127,6 +127,8 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
             "pcb_save",
             "pcb_import_netlist",
             "pcb_tidy_text",
+            "pcb_get_footprint_text",
+            "pcb_set_field_position",
             "pcb_remap_3d_models",
             "pcb_set_footprint_model",
             "pcb_set_layer_stackup",

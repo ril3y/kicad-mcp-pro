@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -182,12 +183,12 @@ async def test_set_model_tool_replaces_adds_and_refuses(
         "pcb_set_footprint_model",
         {"reference": "C1", "path": "${KIPRJMOD}/c.step", "index": 1},
     )
-    assert "model 1 set to ${KIPRJMOD}/c.step" in set_c
+    assert "model 1: path set to ${KIPRJMOD}/c.step" in set_c
     assert "NOT found" in set_c
     add_j = await call_tool_text(
         server, "pcb_set_footprint_model", {"reference": "J1", "path": "${KIPRJMOD}/j.step"}
     )
-    assert "added it" in add_j
+    assert "added ${KIPRJMOD}/j.step" in add_j
     found = {
         (m.reference, m.index): m.path
         for m in model_paths.board_models(board.read_text(encoding="utf-8"))
@@ -276,7 +277,7 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
     added = await call_tool_text(
         server, "pcb_set_footprint_model", {"reference": "J1", "path": "${KIPRJMOD}/j.step"}
     )
-    assert "added it" in added
+    assert "added ${KIPRJMOD}/j.step" in added
     model = board_types_pb2.Footprint3DModel()
     sent[0].proto.definition.items[0].Unpack(model)  # type: ignore[attr-defined]
     assert (model.filename, model.scale.x_nm, model.opacity) == ("${KIPRJMOD}/j.step", 1.0, 1.0)
@@ -484,3 +485,234 @@ def test_preferences_advice_counts_backslash_paths_under_the_variable(tmp_path: 
     assert not pcb_models._setting_keeps_everything("KICAD9_3DMODEL_DIR", tmp_path, paths)
     (tmp_path / "b.step").write_text("", encoding="utf-8")
     assert pcb_models._setting_keeps_everything("KICAD9_3DMODEL_DIR", tmp_path, paths)
+
+
+_REAL_ENTRY = """(kicad_pcb
+\t(version 20250114)
+\t(footprint "easy:TO-252"
+\t\t(property "Reference" "U6" (at 0 0 0))
+\t\t(model "${KIPRJMOD}/libs/m.3dshapes/TO-252.wrl"
+\t\t\t(offset
+\t\t\t\t(xyz 4 -2.2 0)
+\t\t\t)
+\t\t\t(scale
+\t\t\t\t(xyz 1 1 1)
+\t\t\t)
+\t\t\t(rotate
+\t\t\t\t(xyz -0 -0 -90)
+\t\t\t)
+\t\t)
+\t)
+)
+"""
+
+
+def _transforms(text: str) -> dict[tuple[str, int], model_paths.Transform]:
+    return {
+        (m.reference, m.index): model_paths.model_transform(text[m.block_start : m.block_end])
+        for m in model_paths.board_models(text)
+    }
+
+
+def test_rewrite_board_models_sets_the_placement_and_keeps_the_rest() -> None:
+    assert _transforms(_REAL_ENTRY)[("U6", 0)] == {
+        "offset": (4.0, -2.2, 0.0),
+        "scale": (1.0, 1.0, 1.0),
+        "rotate": (0.0, 0.0, -90.0),
+    }
+    new_text = model_paths.rewrite_board_models(
+        _REAL_ENTRY, {}, transforms={(0, 0): {"offset": (0, 0, 0.25)}}
+    )
+    assert _transforms(new_text)[("U6", 0)] == {
+        "offset": (0.0, 0.0, 0.25),
+        "scale": (1.0, 1.0, 1.0),
+        "rotate": (0.0, 0.0, -90.0),
+    }
+    assert "(xyz -0 -0 -90)" in new_text  # what was not named is not rewritten
+
+    # An entry that states no placement gets the values written into it.
+    bare = model_paths.rewrite_board_models(
+        _BOARD, {}, transforms={(1, 1): {"rotate": (0, 0, 180), "scale": (2, 2, 2)}}
+    )
+    placed = _transforms(bare)
+    assert placed[("C1", 1)] == {"rotate": (0.0, 0.0, 180.0), "scale": (2.0, 2.0, 2.0)}
+    assert placed[("C1", 0)] == {} and placed[("R1", 0)]["offset"] == (0.0, 0.0, 0.0)
+
+    added = model_paths.rewrite_board_models(
+        _BOARD, {}, add={2: "j.step"}, transforms={(2, 0): {"offset": (1, 2, 3)}}
+    )
+    assert _transforms(added)[("J1", 0)] == {
+        "offset": (1.0, 2.0, 3.0),
+        "scale": (1.0, 1.0, 1.0),
+        "rotate": (0.0, 0.0, 0.0),
+    }
+    with pytest.raises(ValueError, match="No such footprint model"):
+        model_paths.rewrite_board_models(_BOARD, {}, transforms={(2, 0): {"offset": (1, 2, 3)}})
+
+
+@pytest.mark.anyio
+async def test_set_model_tool_sets_offset_rotation_and_scale_in_the_file(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    _no_open_board(monkeypatch)
+    board = sample_project / "demo.kicad_pcb"
+    board.write_text(_REAL_ENTRY, encoding="utf-8")
+    server = build_server("full")
+
+    result = await call_tool_text(
+        server, "pcb_set_footprint_model", {"reference": "U6", "offset_mm": [0, 0, 0]}
+    )
+    assert "model 0: offset (0, 0, 0) mm" in result
+    text = board.read_text(encoding="utf-8")
+    assert _transforms(text)[("U6", 0)]["offset"] == (0.0, 0.0, 0.0)
+    assert _transforms(text)[("U6", 0)]["rotate"] == (0.0, 0.0, -90.0)
+    assert model_paths.board_models(text)[0].path == "${KIPRJMOD}/libs/m.3dshapes/TO-252.wrl"
+
+    both = await call_tool_text(
+        server,
+        "pcb_set_footprint_model",
+        {"reference": "U6", "path": "x.step", "rotation_deg": [0, 0, 90], "scale": [1, 1, 1.5]},
+    )
+    assert "path set to x.step" in both and "rotation (0, 0, 90) deg" in both
+    text = board.read_text(encoding="utf-8")
+    assert _transforms(text)[("U6", 0)] == {
+        "offset": (0.0, 0.0, 0.0),
+        "scale": (1.0, 1.0, 1.5),
+        "rotate": (0.0, 0.0, 90.0),
+    }
+
+    for args, complaint in (
+        ({"reference": "U6", "offset_mm": [1, 2]}, "offset_mm needs three numbers"),
+        ({"reference": "U6", "scale": [1, 0, 1]}, "scale of 0"),
+        ({"reference": "U6"}, "Give a path"),
+        ({"reference": "U6", "index": 1, "offset_mm": [1, 1, 1]}, "give a path to add one"),
+    ):
+        before = board.read_text(encoding="utf-8")
+        assert complaint in await call_tool_text(server, "pcb_set_footprint_model", args)
+        assert board.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.anyio
+async def test_set_model_tool_takes_the_model_from_the_library_footprint(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb_models
+    from tests.conftest import call_tool_text
+
+    _no_open_board(monkeypatch)
+    board = sample_project / "demo.kicad_pcb"
+    board.write_text(_REAL_ENTRY, encoding="utf-8")
+    library = sample_project / "easy.pretty"
+    library.mkdir()
+    (library / "TO-252.kicad_mod").write_text(
+        '(footprint "TO-252"\n\t(model "${KIPRJMOD}/lib.wrl"\n'
+        "\t\t(offset (xyz 0 0 0))\n\t\t(scale (xyz 1 1 1))\n\t\t(rotate (xyz 0 0 -90))\n\t)\n)\n",
+        encoding="utf-8",
+    )
+    (library / "Bare.kicad_mod").write_text('(footprint "Bare")\n', encoding="utf-8")
+    monkeypatch.setattr(
+        pcb_models, "_footprint_file", lambda lib, name: library / f"{name}.kicad_mod"
+    )
+    server = build_server("full")
+
+    result = await call_tool_text(
+        server, "pcb_set_footprint_model", {"reference": "U6", "from_library": True}
+    )
+    assert "model 0 from easy:TO-252" in result
+    assert "path set to ${KIPRJMOD}/lib.wrl" in result and "offset (0, 0, 0) mm" in result
+    text = board.read_text(encoding="utf-8")
+    assert model_paths.board_models(text)[0].path == "${KIPRJMOD}/lib.wrl"
+    assert _transforms(text)[("U6", 0)] == {
+        "offset": (0.0, 0.0, 0.0),
+        "scale": (1.0, 1.0, 1.0),
+        "rotate": (0.0, 0.0, -90.0),
+    }
+
+    # A value given in the call wins over the library's.
+    await call_tool_text(
+        server,
+        "pcb_set_footprint_model",
+        {"reference": "U6", "from_library": True, "offset_mm": [0, 0, 1]},
+    )
+    assert _transforms(board.read_text(encoding="utf-8"))[("U6", 0)]["offset"] == (0.0, 0.0, 1.0)
+
+    before = board.read_text(encoding="utf-8")
+    missing = await call_tool_text(
+        server, "pcb_set_footprint_model", {"reference": "U6", "from_library": True, "index": 1}
+    )
+    assert "has 1 model(s), none at index 1" in missing
+    board.write_text(before.replace("easy:TO-252", "easy:Gone"), encoding="utf-8")
+    gone = await call_tool_text(
+        server, "pcb_set_footprint_model", {"reference": "U6", "from_library": True}
+    )
+    assert "easy:Gone was not found" in gone
+
+
+@pytest.mark.anyio
+async def test_set_model_tool_sets_the_placement_on_the_open_board(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from google.protobuf.any_pb2 import Any as AnyProto
+    from kipy.board_types import FootprintInstance
+    from kipy.proto.board import board_types_pb2
+
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb_models
+    from tests.conftest import call_tool_text
+
+    proto = board_types_pb2.FootprintInstance()
+    proto.reference_field.text.text.text = "U6"
+    model = board_types_pb2.Footprint3DModel(filename="a.wrl", opacity=1.0)
+    model.offset.x_nm, model.offset.y_nm = 4.0, -2.2
+    model.rotation.z_nm = -90.0
+    model.scale.x_nm = model.scale.y_nm = model.scale.z_nm = 1.0
+    packed = AnyProto()
+    packed.Pack(model)
+    proto.definition.items.append(packed)
+    footprints = [FootprintInstance(proto)]
+    sent: list[Any] = []
+
+    class Board:
+        document = SimpleNamespace(
+            project=SimpleNamespace(path=f"{sample_project}/", name="demo"),
+            board_filename="demo.kicad_pcb",
+        )
+
+        def get_footprints(self) -> list[FootprintInstance]:
+            return footprints
+
+        def update_items(self, items: list[Any]) -> list[Any]:
+            sent.extend(items)
+            return list(items)
+
+    board = Board()
+
+    @contextmanager
+    def transaction():  # noqa: ANN202
+        yield board
+
+    monkeypatch.setattr(pcb_models, "get_board", lambda: board)
+    monkeypatch.setattr(pcb_models, "board_transaction", transaction)
+    monkeypatch.setattr(
+        "kicad_mcp.ipc.open_documents.open_documents", lambda kind, **_: [board.document]
+    )
+    server = build_server("full")
+
+    result = await call_tool_text(
+        server,
+        "pcb_set_footprint_model",
+        {"reference": "U6", "offset_mm": [0, 0, 0.5], "scale": [2, 2, 2]},
+    )
+    assert "U6 on demo.kicad_pcb (open in KiCad): model 0: offset (0, 0, 0.5) mm" in result
+    got = board_types_pb2.Footprint3DModel()
+    sent[0].proto.definition.items[0].Unpack(got)
+    assert (got.offset.x_nm, got.offset.y_nm, got.offset.z_nm) == (0.0, 0.0, 0.5)
+    assert (got.scale.x_nm, got.scale.z_nm) == (2.0, 2.0)
+    assert (got.filename, got.rotation.z_nm) == ("a.wrl", -90.0)  # kept

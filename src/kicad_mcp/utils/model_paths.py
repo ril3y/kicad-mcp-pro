@@ -252,6 +252,62 @@ class BoardModel:
     path: str
     path_start: int  # span of the path token in the board text
     path_end: int
+    block_start: int = 0  # span of the whole (model ...) entry in the board text
+    block_end: int = 0
+
+
+# The placement of a model in its footprint: "offset" (mm), "rotate" (degrees) and
+# "scale", each an (x, y, z). The names are the board file's own keywords.
+Transform = dict[str, tuple[float, float, float]]
+TRANSFORM_KEYS = ("offset", "scale", "rotate")
+_NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+_XYZ = {
+    key: re.compile(rf"\({key}\s*\(xyz\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)\s*\)")
+    for key in TRANSFORM_KEYS
+}
+_LIB_ID = re.compile(r'\(footprint\s+("(?:\\.|[^"\\])*"|[^\s()]+)')
+
+
+def _number(value: float) -> str:
+    text = f"{float(value):.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def _xyz(key: str, values: tuple[float, float, float]) -> str:
+    return f"({key} (xyz {' '.join(_number(value) for value in values)}))"
+
+
+def model_transform(block: str) -> Transform:
+    """The offset, scale and rotation written in one ``(model ...)`` entry."""
+    found: Transform = {}
+    for key, pattern in _XYZ.items():
+        match = pattern.search(block)
+        if match:
+            found[key] = (float(match.group(1)), float(match.group(2)), float(match.group(3)))
+    return found
+
+
+def footprint_models(text: str) -> list[tuple[str, Transform]]:
+    """The models of a ``.kicad_mod`` footprint: path and placement, in file order."""
+    _head, children = top_level_blocks(text, "The footprint file")
+    models = []
+    for start, end, child, _a in children:
+        if child != "model":
+            continue
+        block = text[start:end]
+        found = _MODEL_PATH.match(block)
+        if found:
+            models.append((_atom(found.group(1)), model_transform(block)))
+    return models
+
+
+def footprint_lib_ids(text: str) -> list[str]:
+    """The library id ("Library:Name") of each footprint in the board, in file order."""
+    ids = []
+    for start, end in _footprints(text):
+        found = _LIB_ID.match(text[start:end])
+        ids.append(_atom(found.group(1)) if found else "")
+    return ids
 
 
 def _atom(token: str) -> str:
@@ -305,6 +361,8 @@ def board_models(text: str) -> list[BoardModel]:
                     path=_atom(found.group(1)),
                     path_start=token_start,
                     path_end=token_start + len(found.group(1)),
+                    block_start=start + child_start,
+                    block_end=start + child_end,
                 )
             )
             index += 1
@@ -316,21 +374,44 @@ def rewrite_board_models(
     changes: dict[tuple[int, int], str],
     *,
     add: dict[int, str] | None = None,
+    transforms: dict[tuple[int, int], Transform] | None = None,
 ) -> str:
     """Return the board text with model paths replaced and models added.
 
     ``changes`` maps ``(footprint position, model position)`` to a new path; ``add``
-    maps a footprint position to the path of a model to append to it. Nothing else in
-    the text changes. The result is checked to still parse as a board.
+    maps a footprint position to the path of a model to append to it; ``transforms``
+    maps ``(footprint position, model position)`` to the offset, scale and rotation
+    to write (the position of an added model is the count of models before it).
+    Nothing else in the text changes. The result is checked to still parse as a board.
     """
+    transforms = transforms or {}
     edits: list[tuple[int, int, str]] = []
     seen = set()
+    counts: dict[int, int] = {}
     for model in board_models(text):
         key = (model.footprint, model.index)
+        counts[model.footprint] = model.index + 1
         if key in changes:
             edits.append((model.path_start, model.path_end, _sexpr_string(changes[key])))
             seen.add(key)
-    unknown = set(changes) - seen
+        if key in transforms:
+            seen.add(key)
+            block = text[model.block_start : model.block_end]
+            for name, values in transforms[key].items():
+                match = _XYZ[name].search(block)
+                if match:
+                    edits.append(
+                        (
+                            model.block_start + match.start(),
+                            model.block_start + match.end(),
+                            _xyz(name, values),
+                        )
+                    )
+                else:
+                    close = model.block_end - 1
+                    edits.append((close, close, f"\t{_xyz(name, values)}\n\t\t"))
+    added = {(ordinal, counts.get(ordinal, 0)) for ordinal in (add or {})}
+    unknown = (set(changes) | set(transforms)) - seen - added
     if unknown:
         raise ValueError(f"No such footprint model: {sorted(unknown)}")
     footprints = _footprints(text)
@@ -339,9 +420,12 @@ def rewrite_board_models(
             raise ValueError(f"No footprint at position {ordinal}.")
         _start, end = footprints[ordinal]
         close = end - 1  # the footprint's closing bracket
+        placed: Transform = {"offset": (0, 0, 0), "scale": (1, 1, 1), "rotate": (0, 0, 0)}
+        placed.update(transforms.get((ordinal, counts.get(ordinal, 0)), {}))
         entry = (
-            f"\t(model {_sexpr_string(path)}\n\t\t\t(offset (xyz 0 0 0))\n"
-            "\t\t\t(scale (xyz 1 1 1))\n\t\t\t(rotate (xyz 0 0 0))\n\t\t)\n\t"
+            f"\t(model {_sexpr_string(path)}\n\t\t\t{_xyz('offset', placed['offset'])}\n"
+            f"\t\t\t{_xyz('scale', placed['scale'])}\n"
+            f"\t\t\t{_xyz('rotate', placed['rotate'])}\n\t\t)\n\t"
         )
         edits.append((close, close, entry))
     for start, end, replacement in sorted(edits, key=lambda edit: edit[0], reverse=True):

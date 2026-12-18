@@ -40,6 +40,7 @@ _IPC_MUTATING_TOOLS = [
     "pcb_set_layer_stackup",
     "pcb_set_fab_rules",
     "pcb_tidy_text",
+    "pcb_set_field_position",
     "pcb_refill_zones",
     "pcb_add_track",
     "pcb_add_tracks_bulk",
