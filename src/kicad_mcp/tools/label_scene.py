@@ -29,6 +29,7 @@ from kipy.board_types import (
 )
 from kipy.geometry import Vector2
 from kipy.proto.board.board_types_pb2 import BoardLayer, PadType
+from kipy.proto.common.types.base_types_pb2 import GraphicFillType
 from kipy.proto.common.types.enums_pb2 import HorizontalAlignment, VerticalAlignment
 
 from ..utils.units import nm_to_mm
@@ -59,7 +60,8 @@ class Scene:
     outline_problem: str
     labels: list[LabelSpot]
     bodies: dict[str, Box]  # footprint uuid -> its pads and silkscreen
-    unmeasured: list[str] = field(default_factory=list)  # obstacles KiCad gave no box for
+    # per side, the items KiCad gave no box for (obstacles and labels alike)
+    unmeasured: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _mm(point: Any) -> Point:  # noqa: ANN401 - kipy Vector2
@@ -71,18 +73,37 @@ def _box(box: Any) -> Box:  # noqa: ANN401 - kipy Box2
     return (x, y, x + nm_to_mm(int(box.size.x)), y + nm_to_mm(int(box.size.y)))
 
 
-def mask_margin_mm(pad: Any, board_margin: float) -> float:  # noqa: ANN401 - kipy Pad
-    """The pad's solder-mask margin in mm: its own override, else the board's."""
-    margin: float | None = None
-    for name in ("front_outer_layers", "back_outer_layers"):
-        try:
-            settings = getattr(pad.padstack.proto, name).solder_mask_settings
-            if settings.HasField("solder_mask_margin"):
-                value = float(nm_to_mm(settings.solder_mask_margin.value_nm))
-                margin = value if margin is None else max(margin, value)
-        except (AttributeError, ValueError):
-            continue
-    return max(margin if margin is not None else board_margin, 0.0)
+def mask_margin_mm(
+    pad: Any,  # noqa: ANN401 - kipy Pad
+    side: str,
+    footprint_margin: float | None,
+    board_margin: float,
+) -> float:
+    """The pad's solder-mask margin on one side, in mm, as KiCad resolves it.
+
+    The pad's own override for that side wins, then the footprint's, then the board's.
+    """
+    name = "front_outer_layers" if side == "F" else "back_outer_layers"
+    try:
+        settings = getattr(pad.padstack.proto, name).solder_mask_settings
+        if settings.HasField("solder_mask_margin"):
+            return max(float(nm_to_mm(settings.solder_mask_margin.value_nm)), 0.0)
+    except (AttributeError, ValueError):
+        pass
+    if footprint_margin is not None:
+        return max(footprint_margin, 0.0)
+    return max(board_margin, 0.0)
+
+
+def footprint_mask_margin_mm(footprint: Any) -> float | None:  # noqa: ANN401 - kipy FootprintInstance
+    """The footprint's solder-mask margin override in mm, None when it has none."""
+    try:
+        overrides = footprint.proto.overrides.solder_mask
+        if overrides.HasField("solder_mask_margin"):
+            return float(nm_to_mm(overrides.solder_mask_margin.value_nm))
+    except (AttributeError, ValueError):
+        return None
+    return None
 
 
 def board_mask_margin_mm(pcb_file: Path | None) -> float:
@@ -105,15 +126,27 @@ def _stroke_mm(shape: Any) -> float:  # noqa: ANN401 - kipy BoardShape
         return 0.0
 
 
-def _filled(shape: Any) -> bool:  # noqa: ANN401 - kipy BoardShape
+def _unfilled(shape: Any) -> bool:  # noqa: ANN401 - kipy BoardShape
+    """True only when the shape says outright that it is not filled."""
     try:
-        return bool(shape.attributes.fill.filled)
-    except AttributeError:
-        return True  # unknown: treat the whole area as ink
+        return int(shape.attributes.fill.proto.fill_type) == int(GraphicFillType.GFT_UNFILLED)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
-def _arc_points(start: Point, mid: Point, end: Point, pieces: int = 16) -> list[Point]:
-    """Points along the circular arc through start, mid and end."""
+CURVE_TOLERANCE_MM = 0.005  # most a flattened curve strays from the true one
+
+
+def _pieces(radius: float, sweep: float) -> int:
+    """Chords for an arc so that none strays more than CURVE_TOLERANCE_MM from it."""
+    if radius <= CURVE_TOLERANCE_MM:
+        return 1
+    step = 2 * math.acos(1 - CURVE_TOLERANCE_MM / radius)
+    return max(1, min(20_000, math.ceil(abs(sweep) / step)))
+
+
+def _arc_points(start: Point, mid: Point, end: Point) -> list[Point]:
+    """Points along the circular arc through start, mid and end, within the tolerance."""
     (ax, ay), (bx, by), (cx, cy) = start, mid, end
     d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if abs(d) < 1e-12:
@@ -135,6 +168,7 @@ def _arc_points(start: Point, mid: Point, end: Point, pieces: int = 16) -> list[
     sweep = ccw(a0, a1)
     if ccw(a0, am) > sweep:  # mid is not on the counter-clockwise way round
         sweep -= 2 * math.pi
+    pieces = _pieces(radius, sweep)
     points = [
         (
             ux + radius * math.cos(a0 + sweep * k / pieces),
@@ -144,6 +178,35 @@ def _arc_points(start: Point, mid: Point, end: Point, pieces: int = 16) -> list[
     ]
     points[0], points[-1] = start, end
     return points
+
+
+def _flatten_bezier(
+    p0: Point, p1: Point, p2: Point, p3: Point, run: list[Point], depth: int
+) -> None:
+    """Append points for a cubic Bezier, split until it is within the tolerance.
+
+    A cubic lies within its control polygon; once both inner control points are
+    within the tolerance of the chord, so is the curve.
+    """
+
+    def off_chord(p: Point) -> float:
+        length = math.dist(p0, p3)
+        if length == 0:
+            return math.dist(p, p0)
+        return abs((p3[0] - p0[0]) * (p0[1] - p[1]) - (p0[0] - p[0]) * (p3[1] - p0[1])) / length
+
+    if depth >= 16 or max(off_chord(p1), off_chord(p2)) <= CURVE_TOLERANCE_MM:
+        run.append(p3)
+        return
+
+    def half(a: Point, b: Point) -> Point:
+        return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+
+    p01, p12, p23 = half(p0, p1), half(p1, p2), half(p2, p3)
+    p012, p123 = half(p01, p12), half(p12, p23)
+    middle = half(p012, p123)
+    _flatten_bezier(p0, p01, p012, middle, run, depth + 1)
+    _flatten_bezier(middle, p123, p23, p3, run, depth + 1)
 
 
 def _polyline_points(polyline: Any) -> list[Point]:  # noqa: ANN401 - kipy PolyLine
@@ -165,12 +228,13 @@ def edge_pieces(shape: Any) -> list[list[Point]] | None:  # noqa: ANN401 - kipy 
     if isinstance(shape, BoardCircle):
         cx, cy = _mm(shape.center)
         radius = math.dist((cx, cy), _mm(shape.radius_point))
+        count = max(3, _pieces(radius, 2 * math.pi))
         ring = [
             (
-                cx + radius * math.cos(2 * math.pi * k / 48),
-                cy + radius * math.sin(2 * math.pi * k / 48),
+                cx + radius * math.cos(2 * math.pi * k / count),
+                cy + radius * math.sin(2 * math.pi * k / count),
             )
-            for k in range(48)
+            for k in range(count)
         ]
         return [[*ring, ring[0]]]
     if isinstance(shape, BoardRectangle):
@@ -191,21 +255,8 @@ def edge_pieces(shape: Any) -> list[list[Point]] | None:  # noqa: ANN401 - kipy 
             _mm(shape.control2),
             _mm(shape.end),
         )
-        run = []
-        for k in range(17):
-            t = k / 16
-            run.append(
-                (
-                    (1 - t) ** 3 * p0[0]
-                    + 3 * (1 - t) ** 2 * t * p1[0]
-                    + 3 * (1 - t) * t**2 * p2[0]
-                    + t**3 * p3[0],
-                    (1 - t) ** 3 * p0[1]
-                    + 3 * (1 - t) ** 2 * t * p1[1]
-                    + 3 * (1 - t) * t**2 * p2[1]
-                    + t**3 * p3[1],
-                )
-            )
+        run = [p0]
+        _flatten_bezier(p0, p1, p2, p3, run, 0)
         return [run]
     return None
 
@@ -218,14 +269,15 @@ def _measure(board: Any, items: Sequence[Any]) -> list[Box | None]:  # noqa: ANN
         answer = list(board.get_item_bounding_box(list(items)))
     except Exception:  # noqa: BLE001 - fall back to single requests
         answer = []
-    if len(answer) == len(items):
-        return [None if box is None else _box(box) for box in answer]
+    if len(answer) != len(items):
+        answer = [None] * len(items)
     boxes: list[Box | None] = []
-    for item in items:
-        try:
-            box = board.get_item_bounding_box(item)
-        except Exception:  # noqa: BLE001
-            box = None
+    for item, box in zip(items, answer, strict=True):
+        if box is None:  # ask again on its own
+            try:
+                box = board.get_item_bounding_box(item)
+            except Exception:  # noqa: BLE001
+                box = None
         boxes.append(None if box is None else _box(box))
     return boxes
 
@@ -233,13 +285,15 @@ def _measure(board: Any, items: Sequence[Any]) -> list[Box | None]:  # noqa: ANN
 def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401, C901, PLR0912, PLR0915
     """Everything labels must clear, read from the open board."""
     # (item to measure, kind, sides, owner reference, footprint uuid, extra)
-    entries: list[tuple[Any, str, tuple[str, ...], str, str, float]] = []
+    entries: list[tuple[Any, str, tuple[str, ...], str, str, dict[str, float]]] = []
+    none: dict[str, float] = {}
     edges: list[Any] = []
     labels: list[LabelSpot] = []
     label_rows: list[int] = []
     for footprint in cast(Iterable[Any], board.get_footprints()):
         ref = str(footprint.reference_field.text.value)
         uuid = str(footprint.id.value)
+        own_margin = footprint_mask_margin_mm(footprint)
         for pad in footprint.definition.pads:
             if int(pad.pad_type) in (int(PadType.PT_PTH), int(PadType.PT_NPTH)):
                 sides: tuple[str, ...] = ("F", "B")
@@ -247,13 +301,16 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
                 layers = {int(layer) for layer in pad.padstack.layers}
                 sides = tuple(sorted(_COPPER[layer] for layer in layers if layer in _COPPER))
             if sides:
-                entries.append((pad, "pad", sides, ref, uuid, mask_margin_mm(pad, board_margin)))
+                margins = {
+                    side: mask_margin_mm(pad, side, own_margin, board_margin) for side in sides
+                }
+                entries.append((pad, "pad", sides, ref, uuid, margins))
         for shape in footprint.definition.shapes:
             layer = int(shape.layer)
             if layer in _SILK:
-                entries.append((shape, "silk", (_SILK[layer],), ref, uuid, 0.0))
+                entries.append((shape, "silk", (_SILK[layer],), ref, uuid, none))
             elif layer in _MASK:
-                entries.append((shape, "mask", (_MASK[layer],), ref, uuid, 0.0))
+                entries.append((shape, "mask", (_MASK[layer],), ref, uuid, none))
             elif layer == _EDGE:
                 edges.append(shape)
         for text in footprint.definition.texts:
@@ -265,9 +322,9 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
                     continue
                 if text.id == footprint.reference_field.id or str(text.name) == "Reference":
                     continue  # the Reference itself is added below
-                entries.append((text.text, "text", (_SILK[layer],), ref, uuid, 0.0))
+                entries.append((text.text, "text", (_SILK[layer],), ref, uuid, none))
             elif isinstance(text, BoardText | BoardTextBox):
-                entries.append((text, "text", (_SILK[layer],), ref, uuid, 0.0))
+                entries.append((text, "text", (_SILK[layer],), ref, uuid, none))
         for standard in (
             footprint.value_field,
             footprint.datasheet_field,
@@ -275,32 +332,32 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
         ):
             if standard.visible and int(standard.layer) in _SILK:
                 entries.append(
-                    (standard.text, "text", (_SILK[int(standard.layer)],), ref, uuid, 0.0)
+                    (standard.text, "text", (_SILK[int(standard.layer)],), ref, uuid, none)
                 )
         reference = footprint.reference_field
         if reference.visible and int(reference.layer) in _SILK:
             label_rows.append(len(entries))
             side = _SILK[int(reference.layer)]
-            entries.append((reference.text, "label", (side,), ref, uuid, 0.0))
+            entries.append((reference.text, "label", (side,), ref, uuid, none))
             labels.append(LabelSpot(ref, uuid, side, reference, None))
     for shape in cast(Iterable[Any], board.get_shapes()):
         layer = int(shape.layer)
         if layer in _SILK:
-            entries.append((shape, "silk", (_SILK[layer],), "", "", 0.0))
+            entries.append((shape, "silk", (_SILK[layer],), "", "", none))
         elif layer in _MASK:
-            entries.append((shape, "mask", (_MASK[layer],), "", "", 0.0))
+            entries.append((shape, "mask", (_MASK[layer],), "", "", none))
         elif layer == _EDGE:
             edges.append(shape)
     for text in cast(Iterable[Any], board.get_text()):
         layer = int(getattr(text, "layer", -1))
         if layer in _SILK:
-            entries.append((text, "text", (_SILK[layer],), "", "", 0.0))
+            entries.append((text, "text", (_SILK[layer],), "", "", none))
 
     boxes = _measure(board, [entry[0] for entry in entries])
     obstacles = {"F": label_place.Obstacles(), "B": label_place.Obstacles()}
     body_parts: dict[str, list[Box]] = {}
-    unmeasured: list[str] = []
-    for row, ((item, kind, sides, ref, uuid, margin), box) in enumerate(
+    unmeasured: dict[str, list[str]] = {}
+    for row, ((item, kind, sides, ref, uuid, margins), box) in enumerate(
         zip(entries, boxes, strict=True)
     ):
         owner = {
@@ -311,17 +368,15 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
             "label": f"label {ref}",
         }[kind]
         if box is None:
-            if kind != "label":
-                unmeasured.append(owner)
+            for side in sides:
+                unmeasured.setdefault(side, []).append(owner)
             continue
         if kind == "label":
             labels[label_rows.index(row)].drawn = box
             obstacles[sides[0]].add(box, owner)
             continue
-        if margin:
-            box = label_place.grow(box, margin)
         pieces = [box]
-        if kind == "silk" and isinstance(item, BoardRectangle) and not _filled(item):
+        if kind == "silk" and isinstance(item, BoardRectangle) and _unfilled(item):
             x1, y1, x2, y2 = box
             w = max(_stroke_mm(item), 0.12)
             if x2 - x1 > 2 * w and y2 - y1 > 2 * w:
@@ -334,8 +389,9 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
         if kind in ("pad", "silk") and uuid:
             body_parts.setdefault(uuid, []).extend(pieces)
         for side in sides:
+            grown = margins.get(side, 0.0)
             for piece in pieces:
-                obstacles[side].add(piece, owner)
+                obstacles[side].add(label_place.grow(piece, grown) if grown else piece, owner)
     bodies = {
         uuid: cast(Box, label_place.union(parts)) for uuid, parts in body_parts.items() if parts
     }
@@ -356,7 +412,7 @@ def read_scene(board: Any, board_margin: float = 0.0) -> Scene:  # noqa: ANN401,
         problem = f"the Edge.Cuts outline has {unclosed} open run(s) (not closed)"
     elif not rings:
         problem = "the board has no Edge.Cuts outline"
-    outline = label_place.Outline(rings) if not problem else None
+    outline = label_place.Outline(rings, CURVE_TOLERANCE_MM) if not problem else None
     return Scene(obstacles, outline, problem, labels, bodies, unmeasured)
 
 

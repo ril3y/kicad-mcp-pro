@@ -15,8 +15,9 @@ from kipy.common_types import Text
 from kipy.geometry import Vector2
 from kipy.proto.board import board_types_pb2
 
-from kicad_mcp.tools import label_place
+from kicad_mcp.tools import label_place, label_scene
 from kicad_mcp.tools.label_place import Label, Obstacles, Outline, close_rings, overlaps, place
+from kicad_mcp.tools.pcb_board_tools import _recheck
 from tests.conftest import call_tool_text
 from tests.unit.test_pcb_field_position import _MM, _Board
 
@@ -275,7 +276,7 @@ async def test_place_reference_labels_plans_then_applies_and_checks(server: Any)
 
     applied = await call_tool_text(mcp, "pcb_place_reference_labels", {"dry_run": False})
     assert "Updated 1 field(s) on 1 footprint(s)" in applied
-    assert "Checked after applying: none of the 1 moved label(s) overlaps anything." in applied
+    assert "Checked after applying: all 1 moved label(s) are clear." in applied
     assert board.updates == 1
     moved = _drawn(board)
     assert not overlaps(moved, (8.5, 9.5, 11.5, 10.5))
@@ -369,7 +370,7 @@ async def test_a_refused_move_is_reported_by_the_check_after(server: Any) -> Non
     board.refuse.add("R1")
     answer = await call_tool_text(server(board), "pcb_place_reference_labels", {"dry_run": False})
     assert answer.startswith("Plan: move 1 label(s)")
-    assert "Checked after applying; still overlapping (look before saving):" in answer
+    assert "Checked after applying (look before saving):\nStill overlapping:" in answer
     assert "- R1: overlaps pad of R1" in answer
 
 
@@ -385,3 +386,92 @@ async def test_place_reference_labels_refuses_unknown_references_and_bad_numbers
     bad = await call_tool_text(mcp, "pcb_place_reference_labels", {"reach_mm": -1})
     assert bad == "reach_mm must be between 0 and 50 mm."
     assert board.updates == 0
+
+
+@pytest.mark.anyio
+async def test_an_unmeasured_label_elsewhere_stops_moves_on_its_side(server: Any) -> None:  # noqa: ANN401
+    board = _LabelBoard(_part("R1", 10, 10, 0.0), _part("R2", 10, 6, 3.0))
+    board.unmeasured.add("label-fp-R2")  # R2's label sits right where R1 would go
+    answer = await call_tool_text(
+        server(board), "pcb_place_reference_labels", {"references": ["R1"], "dry_run": False}
+    )
+    assert "KiCad gave no box for 1 item(s) on the F side (e.g. label R2)" in answer
+    assert "- R1: something on its side has no box (see below)" in answer
+    assert board.updates == 0
+
+
+@pytest.mark.anyio
+async def test_a_footprint_mask_margin_is_kept_clear(server: Any) -> None:  # noqa: ANN401
+    part = _part("R1", 10, 10, 0.0)
+    proto = part.proto
+    proto.overrides.solder_mask.solder_mask_margin.value_nm = 250_000
+    board = _LabelBoard(FootprintInstance(proto))
+    await call_tool_text(server(board), "pcb_place_reference_labels", {"dry_run": False})
+    moved = _drawn(board)
+    for x1, y1, x2, y2 in _R1_PADS:
+        assert not overlaps(moved, (x1 - 0.25, y1 - 0.25, x2 + 0.25, y2 + 0.25))
+
+
+def test_a_pad_override_wins_per_side_then_the_footprint_then_the_board() -> None:
+    pad = board_types_pb2.Pad()
+    pad.pad_stack.front_outer_layers.solder_mask_settings.solder_mask_margin.value_nm = 100_000
+    wrapped = Pad(pad)
+    assert label_scene.mask_margin_mm(wrapped, "F", 0.25, 0.05) == pytest.approx(0.1)
+    assert label_scene.mask_margin_mm(wrapped, "B", 0.25, 0.05) == pytest.approx(0.25)
+    assert label_scene.mask_margin_mm(wrapped, "B", None, 0.05) == pytest.approx(0.05)
+
+
+def test_a_curved_cut_out_keeps_its_true_edge() -> None:
+    half = label_scene._arc_points((150.0, 0.0), (0.0, 150.0), (-150.0, 0.0))
+    for x, y in half:
+        assert math.hypot(x, y) == pytest.approx(150.0, abs=1e-9)
+    for (ax, ay), (bx, by) in zip(half, half[1:], strict=False):
+        mx, my = (ax + bx) / 2, (ay + by) / 2
+        assert 150.0 - math.hypot(mx, my) <= label_scene.CURVE_TOLERANCE_MM + 1e-9
+    outer = [(-200.0, -200.0), (200.0, -200.0), (200.0, 200.0), (-200.0, 200.0)]
+    outline = Outline([outer, half], label_scene.CURVE_TOLERANCE_MM)
+    assert not outline.fits((14.7, 149.2, 16.7, 150.0), 0.3)  # the review's case
+    assert outline.fits((14.7, 152.0, 16.7, 152.8), 0.3)
+
+
+def test_bezier_and_circle_edges_are_flattened_within_the_tolerance() -> None:
+    from kipy.board_types import BoardBezier, BoardCircle
+
+    circle = BoardCircle()
+    circle.center = Vector2.from_xy(0, 0)
+    circle.radius_point = Vector2.from_xy(100 * _MM, 0)
+    ring = label_scene.edge_pieces(circle)[0]  # type: ignore[index]
+    for (ax, ay), (bx, by) in zip(ring, ring[1:], strict=False):
+        assert 100.0 - math.hypot((ax + bx) / 2, (ay + by) / 2) <= label_scene.CURVE_TOLERANCE_MM
+    curve = BoardBezier()
+    curve.start, curve.end = Vector2.from_xy(0, 0), Vector2.from_xy(100 * _MM, 0)
+    curve.control1 = Vector2.from_xy(0, 100 * _MM)
+    curve.control2 = Vector2.from_xy(100 * _MM, 100 * _MM)
+    run = label_scene.edge_pieces(curve)[0]  # type: ignore[index]
+    assert run[0] == (0.0, 0.0) and run[-1] == (100.0, 0.0)
+    top = max(y for _x, y in run)
+    assert 75.0 - top <= label_scene.CURVE_TOLERANCE_MM  # the curve peaks at 75 mm
+
+
+def test_a_rectangle_of_unknown_fill_counts_as_filled() -> None:
+    rectangle = BoardRectangle()
+    assert not label_scene._unfilled(rectangle)
+    rectangle.attributes.fill.filled = False
+    assert label_scene._unfilled(rectangle)
+
+
+def test_the_check_after_applying_reports_what_it_could_not_see() -> None:
+    board = _LabelBoard(_part("R1", 10, 10, 0.0))
+    lines = _recheck(board, 0.0, {"R2": "fp-R2"}, 0.1, 0.3)
+    assert lines == [
+        "Checked after applying (look before saving):",
+        "Not checked:",
+        "- R2: its label was not found on the board",
+    ]
+    board.unmeasured.add("pad-fp-R1-1")
+    lines = _recheck(board, 0.0, {"R1": "fp-R1"}, 0.1, 0.3)
+    assert "- R1: 1 item(s) on its side have no box" in lines
+    board.unmeasured.clear()
+    board.footprints[0].reference_field.text.position = Vector2.from_xy(10 * _MM, int(9.05 * _MM))
+    lines = _recheck(board, 0.0, {"R1": "fp-R1"}, 0.1, 0.3)
+    assert lines[1:] == ["Clear, but closer than asked:", "- R1: closer than asked to pad of R1"]

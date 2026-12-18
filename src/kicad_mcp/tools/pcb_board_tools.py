@@ -157,18 +157,41 @@ def _listed(title: str, rows: list[str]) -> list[str]:
     return [f"{title}:", *(f"- {row}" for row in rows)] if rows else []
 
 
-def _recheck(board: Any, margin: float, moved: list[str]) -> list[str]:  # noqa: ANN401
-    """Measure the board again and list moved labels that still overlap something."""
-    scene = label_scene.read_scene(board, margin)
+def _recheck(
+    board: Any,  # noqa: ANN401 - kipy Board
+    margin: float,
+    moved: dict[str, str],
+    clearance: float,
+    edge_clearance: float,
+) -> list[str]:
+    """Measure the board again and report each moved label by its footprint.
+
+    ``moved`` maps reference to footprint uuid. A label is "overlaps" when it
+    touches something, "closer than asked" when it only misses the gap, and
+    "not checked" when its footprint, its box or something on its side was not
+    measured.
+    """
+    try:
+        scene = label_scene.read_scene(board, margin)
+    except Exception as exc:  # noqa: BLE001 - keep the update result above
+        return [f"Could not check the result (reading the board failed: {exc})."]
     if scene.outline is None:
         return [f"Could not check the result: {scene.outline_problem}."]
-    wanted = set(moved)
-    problems: list[str] = []
-    for spot in scene.labels:
-        if spot.reference not in wanted:
+    found = {spot.footprint: spot for spot in scene.labels}
+    overlapping: list[str] = []
+    close: list[str] = []
+    unchecked: list[str] = []
+    for ref, footprint in moved.items():
+        spot = found.get(footprint)
+        if spot is None:
+            unchecked.append(f"{ref}: its label was not found on the board")
             continue
         if spot.drawn is None:
-            problems.append(f"{spot.reference}: KiCad gave no box after the move")
+            unchecked.append(f"{ref}: KiCad gave no box for the label")
+            continue
+        if scene.unmeasured.get(spot.side):
+            count = len(scene.unmeasured[spot.side])
+            unchecked.append(f"{ref}: {count} item(s) on its side have no box")
             continue
         own = scene.obstacles[spot.side]
         key = _find_key(own, spot.drawn, f"label {spot.reference}")
@@ -176,14 +199,18 @@ def _recheck(board: Any, margin: float, moved: list[str]) -> list[str]:  # noqa:
             own.remove(key)
         why = label_place.is_clear(spot.drawn, own, scene.outline, 0.0, 0.0)
         if why is not None:
-            problems.append(f"{spot.reference}: overlaps {why}")
-    if not problems:
-        return [
-            f"Checked after applying: none of the {len(moved)} moved label(s) overlaps anything."
-        ]
-    return ["Checked after applying; still overlapping (look before saving):"] + [
-        f"- {row}" for row in problems
-    ]
+            overlapping.append(f"{ref}: overlaps {why}")
+            continue
+        why = label_place.is_clear(spot.drawn, own, scene.outline, clearance, edge_clearance)
+        if why is not None:
+            close.append(f"{ref}: closer than asked to {why}")
+    if not (overlapping or close or unchecked):
+        return [f"Checked after applying: all {len(moved)} moved label(s) are clear."]
+    lines = ["Checked after applying (look before saving):"]
+    lines.extend(_listed("Still overlapping", overlapping))
+    lines.extend(_listed("Clear, but closer than asked", close))
+    lines.extend(_listed("Not checked", unchecked))
+    return lines
 
 
 def _as_before(field: Any, want: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
@@ -860,6 +887,7 @@ def register(mcp: FastMCP) -> None:
                 )
         names = list(dict.fromkeys(wanted)) if wanted is not None else list(by_ref)
         skipped: list[str] = []
+        blocked: set[str] = set()
         chosen: list[label_scene.LabelSpot] = []
         for ref in names:
             spots = by_ref[ref]
@@ -869,6 +897,10 @@ def register(mcp: FastMCP) -> None:
             spot = spots[0]
             if spot.drawn is None:
                 skipped.append(f"{ref}: KiCad gave no box for this label")
+                continue
+            if scene.unmeasured.get(spot.side):
+                blocked.add(spot.side)
+                skipped.append(f"{ref}: something on its side has no box (see below)")
                 continue
             if only_overlapping:
                 own = scene.obstacles[spot.side]
@@ -881,11 +913,12 @@ def register(mcp: FastMCP) -> None:
                     continue
             chosen.append(spot)
         warnings: list[str] = []
-        if scene.unmeasured:
-            warnings.append(
-                f"KiCad gave no box for {len(scene.unmeasured)} item(s) (e.g. "
-                f"{', '.join(scene.unmeasured[:3])}); they were not avoided."
-            )
+        for side, items in sorted(scene.unmeasured.items()):
+            if items:
+                warnings.append(
+                    f"KiCad gave no box for {len(items)} item(s) on the {side} side (e.g. "
+                    f"{', '.join(items[:3])}), so no label on that side is moved."
+                )
         if not chosen:
             count = len(names) - len(skipped)
             head = f"All {count} chosen label(s) are already clear; nothing to move."
@@ -958,7 +991,9 @@ def register(mcp: FastMCP) -> None:
         ]
         applied = pcb_set_field_position(moves=moves)
         lines.extend(["", "Applying the plan:", applied, ""])
-        lines.extend(_recheck(board, margin, [plan.reference for plan in moving]))
+        footprints = {spot.reference: spot.footprint for spot in chosen}
+        moved = {plan.reference: footprints[plan.reference] for plan in moving}
+        lines.extend(_recheck(board, margin, moved, clearance_mm, edge_clearance_mm))
         return "\n".join(lines)
 
     @mcp.tool()

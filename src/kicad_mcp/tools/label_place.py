@@ -198,7 +198,10 @@ def _crosses_box(a: Point, b: Point, box: Box) -> bool:
 class Outline:
     """The board's closed Edge.Cuts contours."""
 
-    def __init__(self, rings: list[list[Point]]) -> None:
+    def __init__(self, rings: list[list[Point]], allowance: float = 0.0) -> None:
+        # How far the contours may stray from the true edge (curves flattened to
+        # chords); every fit test keeps this much extra room.
+        self.allowance = allowance
         self.rings = [ring for ring in rings if len(ring) >= 3]
         self._segments: list[tuple[Point, Point]] = []
         self._grid: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -236,7 +239,7 @@ class Outline:
 
     def fits(self, box: Box, clearance: float) -> bool:
         """Whether the box, grown by ``clearance``, lies wholly on board material."""
-        padded = grow(box, clearance)
+        padded = grow(box, clearance + self.allowance)
         corners = (
             (padded[0], padded[1]),
             (padded[2], padded[1]),
