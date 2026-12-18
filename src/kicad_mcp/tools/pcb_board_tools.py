@@ -9,11 +9,10 @@ from typing import Any, cast
 
 from kipy.board_types import (
     BoardItem,
-    BoardRectangle,
     Field,
 )
 from kipy.geometry import Vector2
-from kipy.proto.board.board_types_pb2 import BoardLayer, PadType
+from kipy.proto.board.board_types_pb2 import BoardLayer
 from kipy.proto.common.types.enums_pb2 import HorizontalAlignment, VerticalAlignment
 from mcp.server.fastmcp import FastMCP
 
@@ -29,7 +28,7 @@ from ..connection import (
 from ..models.common import _FootprintLike
 from ..utils.layers import resolve_layer
 from ..utils.units import mm_to_nm, nm_to_mm
-from . import label_place
+from . import label_place, label_scene
 from .metadata import requires_kicad_running
 from .pcb import UPDATE_REFUSED, UPDATE_UNANSWERED, update_items_confirmed
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
@@ -146,25 +145,45 @@ _CHANGE_KEYS = ("x_mm", "angle", "layer", "hidden", "justify")
 _NM_LIMIT = (-(2**31) + 1, 2**31 - 1)  # KiCad holds board coordinates as int32 nm
 
 
-def _mask_margin_mm(pad: Any) -> float:  # noqa: ANN401 - kipy Pad
-    """The pad's own solder-mask margin in mm (the larger side), 0 when it has none."""
-    margin = 0.0
-    for name in ("front_outer_layers", "back_outer_layers"):
-        try:
-            settings = getattr(pad.padstack.proto, name).solder_mask_settings
-            if settings.HasField("solder_mask_margin"):
-                margin = max(margin, float(nm_to_mm(settings.solder_mask_margin.value_nm)))
-        except (AttributeError, ValueError):
+def _find_key(obstacles: label_place.Obstacles, box: label_place.Box, owner: str) -> int | None:
+    """The key of the obstacle with exactly this box and owner."""
+    for key, (other, name) in obstacles._boxes.items():  # noqa: SLF001 - same package
+        if name == owner and other == box:
+            return key
+    return None
+
+
+def _listed(title: str, rows: list[str]) -> list[str]:
+    return [f"{title}:", *(f"- {row}" for row in rows)] if rows else []
+
+
+def _recheck(board: Any, margin: float, moved: list[str]) -> list[str]:  # noqa: ANN401
+    """Measure the board again and list moved labels that still overlap something."""
+    scene = label_scene.read_scene(board, margin)
+    if scene.outline is None:
+        return [f"Could not check the result: {scene.outline_problem}."]
+    wanted = set(moved)
+    problems: list[str] = []
+    for spot in scene.labels:
+        if spot.reference not in wanted:
             continue
-    return margin
-
-
-def _stroke_mm(shape: Any) -> float:  # noqa: ANN401 - kipy BoardShape
-    """A shape's line width in mm, 0 when it cannot be read."""
-    try:
-        return float(nm_to_mm(int(shape.attributes.stroke.width)))
-    except (AttributeError, TypeError, ValueError):
-        return 0.0
+        if spot.drawn is None:
+            problems.append(f"{spot.reference}: KiCad gave no box after the move")
+            continue
+        own = scene.obstacles[spot.side]
+        key = _find_key(own, spot.drawn, f"label {spot.reference}")
+        if key is not None:
+            own.remove(key)
+        why = label_place.is_clear(spot.drawn, own, scene.outline, 0.0, 0.0)
+        if why is not None:
+            problems.append(f"{spot.reference}: overlaps {why}")
+    if not problems:
+        return [
+            f"Checked after applying: none of the {len(moved)} moved label(s) overlaps anything."
+        ]
+    return ["Checked after applying; still overlapping (look before saving):"] + [
+        f"- {row}" for row in problems
+    ]
 
 
 def _as_before(field: Any, want: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
@@ -788,26 +807,28 @@ def register(mcp: FastMCP) -> None:
         """Move footprint Reference labels to the nearest clear spot on the silkscreen.
 
         A clear spot keeps the label's box ``clearance_mm`` away from every pad on its
-        side of the board (its own included), from silkscreen graphics and other labels,
-        and ``edge_clearance_mm`` inside the board edge. The label stays near where it
-        is, on the same side of its part when possible, at 0 or 90 degrees, centred on
-        its position. Labels are placed one at a time, each clearing the ones before.
+        side of the board (its own included, grown by its solder-mask margin), from
+        silkscreen and mask graphics, texts and other labels, and ``edge_clearance_mm``
+        inside the board outline (cut-outs included). The label stays near its part,
+        on the same side of it when possible, at 0 or 90 degrees, anchored at its
+        centre. Labels are placed one at a time, each clearing the ones before.
 
-        Start with dry_run=True (the default) to see the planned moves and the labels
-        that found no spot; then call again with dry_run=False to apply them through
-        pcb_set_field_position. Nothing is saved until pcb_save().
+        Start with dry_run=True (the default) to see the plan and the labels that
+        found no spot; then call again with dry_run=False to apply it through
+        pcb_set_field_position. After applying, the board is measured again and any
+        label still overlapping something is listed. Nothing is saved until pcb_save().
 
         Args:
-            references: Only these references. Default: every visible Reference label
-                on the silkscreen.
+            references: Only these references. None (the default): every visible
+                Reference label on the silkscreen. An empty list does nothing.
             only_overlapping: Move only labels that now overlap a pad, silkscreen,
-                another label or the board edge (the silk_overlap and
-                silk_over_copper cases of DRC). False moves every chosen label that is
-                not already clear with ``clearance_mm``.
+                text, another label or the board edge (the silk_overlap and
+                silk_over_copper cases of DRC). False also moves labels that are clear
+                but closer than ``clearance_mm``.
             dry_run: Plan only.
             clearance_mm: Gap kept around each label.
             edge_clearance_mm: Gap kept to the board edge.
-            reach_mm: How far a label may move from its part.
+            reach_mm: How far a label's box may be from its part.
             allow_90: Allow labels turned 90 degrees.
         """
         for name, value in (
@@ -817,180 +838,98 @@ def register(mcp: FastMCP) -> None:
         ):
             if not math.isfinite(value) or value < 0 or value > 50:
                 return f"{name} must be between 0 and 50 mm."
+        if references is not None and not references:
+            return "No references given; nothing was changed."
         board = get_board()
-        footprints = list(cast(Iterable[Any], board.get_footprints()))
-        silk = {int(BoardLayer.BL_F_SilkS): "F", int(BoardLayer.BL_B_SilkS): "B"}
-        copper = {int(BoardLayer.BL_F_Cu): "F", int(BoardLayer.BL_B_Cu): "B"}
-        # (item, kind, sides, owner reference) for one batched bounding-box request
-        items: list[tuple[Any, str, tuple[str, ...], str]] = []
-        labels_at: dict[str, int] = {}
-        margins: dict[int, float] = {}  # pad item -> its solder-mask opening margin
-        for footprint in footprints:
-            ref = str(footprint.reference_field.text.value)
-            for pad in footprint.definition.pads:
-                if int(pad.pad_type) in (int(PadType.PT_PTH), int(PadType.PT_NPTH)):
-                    sides: tuple[str, ...] = ("F", "B")
-                else:
-                    sides = tuple(
-                        sorted(
-                            {
-                                copper[int(layer)]
-                                for layer in pad.padstack.layers
-                                if int(layer) in copper
-                            }
-                        )
-                    )
-                if sides:
-                    margins[len(items)] = _mask_margin_mm(pad)
-                    items.append((pad, "pad", sides, ref))
-            for shape in footprint.definition.shapes:
-                if int(shape.layer) in silk:
-                    items.append((shape, "silk", (silk[int(shape.layer)],), ref))
-            for text_field in _footprint_fields(footprint):
-                if text_field.visible and int(text_field.layer) in silk:
-                    kind = "label" if _field_name(text_field) == "Reference" else "text"
-                    if kind == "label":
-                        labels_at[ref] = len(items)
-                    items.append((text_field, kind, (silk[int(text_field.layer)],), ref))
-        edge_shapes: list[Any] = []
-        for shape in cast(Iterable[Any], board.get_shapes()):
-            if int(shape.layer) in silk:
-                items.append((shape, "silk", (silk[int(shape.layer)],), ""))
-            elif int(shape.layer) == int(BoardLayer.BL_Edge_Cuts):
-                edge_shapes.append(shape)
-        for text in cast(Iterable[Any], board.get_text()):
-            if int(getattr(text, "layer", -1)) in silk:
-                items.append((text, "text", (silk[int(text.layer)],), ""))
-        wanted = {ref.strip() for ref in references} if references else None
+        margin = label_scene.board_mask_margin_mm(get_config().pcb_file)
+        scene = label_scene.read_scene(board, margin)
+        if scene.outline is None:
+            return f"Nothing was changed: {scene.outline_problem}."
+        outline = scene.outline
+        by_ref: dict[str, list[label_scene.LabelSpot]] = {}
+        for spot in scene.labels:
+            by_ref.setdefault(spot.reference, []).append(spot)
+        wanted = [ref.strip() for ref in references] if references is not None else None
         if wanted is not None:
-            missing = sorted(wanted - set(labels_at))
+            missing = sorted({ref for ref in wanted if ref not in by_ref})
             if missing:
                 return (
                     "Nothing was changed. No visible Reference label on the silkscreen for: "
                     + ", ".join(missing)
                     + "."
                 )
-        targets = [ref for ref in labels_at if wanted is None or ref in wanted]
-        if not targets:
-            return "No Reference labels on the silkscreen to place."
-
-        def mm_box(box: Any) -> label_place.Box:  # noqa: ANN401 - kipy Box2
-            x, y = nm_to_mm(box.pos.x), nm_to_mm(box.pos.y)
-            return (x, y, x + nm_to_mm(box.size.x), y + nm_to_mm(box.size.y))
-
-        queried = [item.text if kind in ("label", "text") and isinstance(item, Field) else item
-                   for item, kind, _s, _r in items]  # fmt: skip
-        boxes = list(board.get_item_bounding_box(queried)) if queried else []
-        edge_boxes = [
-            mm_box(b) for b in (board.get_item_bounding_box(edge_shapes) if edge_shapes else [])
-            if b is not None
-        ]  # fmt: skip
-        outline = label_place.union(edge_boxes)
-        if outline is None:
-            return "The board has no Edge.Cuts outline to keep labels inside."
-        holes = label_place.Obstacles()
-        for edge in edge_boxes:
-            # Shapes wholly inside the outline are cut-outs.
-            if (
-                edge[0] > outline[0]
-                and edge[1] > outline[1]
-                and edge[2] < outline[2]
-                and edge[3] < outline[3]
-            ):
-                holes.add(edge, "a board cut-out")
-        obstacles = {"F": label_place.Obstacles(), "B": label_place.Obstacles()}
-        body: dict[str, list[label_place.Box]] = {}
-        found: dict[int, label_place.Box] = {}
-        for index, ((item, kind, sides, ref), box) in enumerate(zip(items, boxes, strict=True)):
-            if box is None:
+        names = list(dict.fromkeys(wanted)) if wanted is not None else list(by_ref)
+        skipped: list[str] = []
+        chosen: list[label_scene.LabelSpot] = []
+        for ref in names:
+            spots = by_ref[ref]
+            if len(spots) > 1:
+                skipped.append(f"{ref}: used by {len(spots)} footprints, so it is ambiguous")
                 continue
-            found[index] = mm_box(box)
-            if index in margins:
-                # The silkscreen has to clear the mask opening, not just the copper.
-                found[index] = label_place.grow(found[index], margins[index])
-            pieces = [found[index]]
-            if kind == "silk" and isinstance(item, BoardRectangle):
-                # An outline: its four sides, not the area it frames.
-                x1, y1, x2, y2 = found[index]
-                w = max(_stroke_mm(item), 0.12)
-                pieces = [
-                    (x1, y1, x2, y1 + w),
-                    (x1, y2 - w, x2, y2),
-                    (x1, y1, x1 + w, y2),
-                    (x2 - w, y1, x2, y2),
-                ]
-            if kind in ("pad", "silk") and ref:
-                body.setdefault(ref, []).extend(pieces)
-            if kind == "label":
-                continue  # added below, as labels
-            owner = {
-                "pad": f"pad of {ref}",
-                "silk": f"silkscreen of {ref}" if ref else "board silkscreen",
-                "text": f"text of {ref}" if ref else "board text",
-            }[kind]
-            for side in sides:
-                for piece in pieces:
-                    obstacles[side].add(piece, owner)
-        labels: dict[str, label_place.Label] = {}
-        for ref, index in labels_at.items():
-            if index not in found:
+            spot = spots[0]
+            if spot.drawn is None:
+                skipped.append(f"{ref}: KiCad gave no box for this label")
                 continue
-            text_field = items[index][0]
-            side = items[index][2][0]
-            drawn_box = found[index]
-            drawn = float(text_field.text.attributes.angle) % 180
-            upright = 90.0 if abs(drawn - 90) < 1 else 0.0
-            wide, high = drawn_box[2] - drawn_box[0], drawn_box[3] - drawn_box[1]
-            length, height = (high, wide) if upright == 90.0 else (wide, high)
-            centre = ((drawn_box[0] + drawn_box[2]) / 2, (drawn_box[1] + drawn_box[3]) / 2)
-            label = label_place.Label(
-                ref, side, centre, upright, length, height, label_place.union(body.get(ref, []))
-            )
-            label.key = obstacles[side].add(drawn_box, f"label {ref}")
-            labels[ref] = label
-        inside = label_place.grow(outline, -edge_clearance_mm)
-        chosen: list[str] = []
-        for ref in targets:
-            if ref not in labels:
-                continue
-            label = labels[ref]
-            if only_overlapping and label.key is not None:
-                obstacles[label.side].remove(label.key)
-                why = label_place.is_clear(
-                    label, label.box(*label.centre, label.angle), obstacles[label.side],
-                    inside, holes, 0.0,
-                )  # fmt: skip
-                label.key = obstacles[label.side].add(
-                    label.box(*label.centre, label.angle), f"label {ref}"
-                )
+            if only_overlapping:
+                own = scene.obstacles[spot.side]
+                key = _find_key(own, spot.drawn, f"label {ref}")
+                if key is not None:
+                    own.remove(key)
+                why = label_place.is_clear(spot.drawn, own, outline, 0.0, 0.0)
+                own.add(spot.drawn, f"label {ref}")
                 if why is None:
                     continue
-            chosen.append(ref)
-        if not chosen:
-            return f"All {len(targets)} chosen label(s) are already clear; nothing to move."
-        angles = (0.0, 90.0) if allow_90 else (0.0,)
-        plans = [
-            label_place.place(
-                labels[ref], obstacles[labels[ref].side], outline, holes,
-                clearance=clearance_mm, edge_clearance=edge_clearance_mm, reach=reach_mm,
-                angles=angles,
+            chosen.append(spot)
+        warnings: list[str] = []
+        if scene.unmeasured:
+            warnings.append(
+                f"KiCad gave no box for {len(scene.unmeasured)} item(s) (e.g. "
+                f"{', '.join(scene.unmeasured[:3])}); they were not avoided."
             )
-            for ref in chosen
-        ]  # fmt: skip
+        if not chosen:
+            count = len(names) - len(skipped)
+            head = f"All {count} chosen label(s) are already clear; nothing to move."
+            return "\n".join([head, *_listed("Skipped", skipped), *warnings])
+        angles = (0.0, 90.0) if allow_90 else (0.0,)
+        kicad = get_kicad()
+        plans: list[label_place.Placement] = []
+        for spot in chosen:
+            drawn = cast(label_place.Box, spot.drawn)
+            shapes = label_scene.label_shapes(kicad, spot, angles)
+            if not shapes:
+                skipped.append(f"{spot.reference}: KiCad could not measure the text")
+                continue
+            own = scene.obstacles[spot.side]
+            label = label_place.Label(
+                spot.reference, spot.side,
+                ((drawn[0] + drawn[2]) / 2, (drawn[1] + drawn[3]) / 2),
+                float(spot.field.text.attributes.angle), drawn,
+                scene.bodies.get(spot.footprint), shapes,
+                _find_key(own, drawn, f"label {spot.reference}"),
+            )  # fmt: skip
+            plans.append(
+                label_place.place(
+                    label,
+                    own,
+                    outline,
+                    clearance=clearance_mm,
+                    edge_clearance=edge_clearance_mm,
+                    reach=reach_mm,
+                )  # fmt: skip
+            )
         moving = [p for p in plans if p.new is not None and p.reason != "already clear"]
         stuck = [p for p in plans if p.new is None]
         clear = [p for p in plans if p.reason == "already clear"]
         lines = [
-            f"{'Planned' if dry_run else 'Moving'} {len(moving)} label(s); "
-            f"{len(clear)} already clear; {len(stuck)} without a clear spot."
+            f"Plan: move {len(moving)} label(s); {len(clear)} already clear; "
+            f"{len(stuck)} without a clear spot."
         ]
         for plan in moving:
-            if plan.new is None:
-                continue
+            new = cast(tuple[float, float], plan.new)
+            note = f" -- {plan.reason}" if plan.reason else ""
             lines.append(
                 f"- {plan.reference}: ({plan.old[0]:.3f}, {plan.old[1]:.3f}) {plan.old_angle:g} deg"
-                f" -> ({plan.new[0]:.3f}, {plan.new[1]:.3f}) {plan.angle:g} deg,"
-                f" {plan.moved_mm:.2f} mm{f' -- {plan.reason}' if plan.reason else ''}"
+                f" -> ({new[0]:.3f}, {new[1]:.3f}) {plan.angle:g} deg, {plan.moved_mm:.2f} mm{note}"
             )
         if stuck:
             lines.append("No clear spot (move these by hand, or allow a longer reach):")
@@ -999,27 +938,28 @@ def register(mcp: FastMCP) -> None:
                     f"; blocked mostly by {', '.join(plan.blockers)}" if plan.blockers else ""
                 )
                 lines.append(f"- {plan.reference}: {plan.reason}{blockers}")
+        lines.extend(_listed("Skipped", skipped))
+        lines.extend(warnings)
         if dry_run or not moving:
             if dry_run and moving:
                 lines.append(
                     "Dry run: nothing was changed. Call again with dry_run=False to apply."
                 )
             return "\n".join(lines)
-        moves: list[dict[str, Any]] = []
-        for plan in moving:
-            if plan.new is None:
-                continue
-            moves.append(
-                {
-                    "reference": plan.reference,
-                    "x_mm": round(plan.new[0], 4),
-                    "y_mm": round(plan.new[1], 4),
-                    "angle": plan.angle,
-                    "justify": "center center",
-                }
-            )
+        moves = [
+            {
+                "reference": plan.reference,
+                "x_mm": round(cast(tuple[float, float], plan.new)[0], 4),
+                "y_mm": round(cast(tuple[float, float], plan.new)[1], 4),
+                "angle": plan.angle,
+                "justify": "center center",
+            }
+            for plan in moving
+        ]
         applied = pcb_set_field_position(moves=moves)
-        return "\n".join([*lines, "", applied])
+        lines.extend(["", "Applying the plan:", applied, ""])
+        lines.extend(_recheck(board, margin, [plan.reference for plan in moving]))
+        return "\n".join(lines)
 
     @mcp.tool()
     def pcb_save() -> str:
