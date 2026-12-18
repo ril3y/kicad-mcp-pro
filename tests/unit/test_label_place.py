@@ -475,3 +475,18 @@ def test_the_check_after_applying_reports_what_it_could_not_see() -> None:
     board.footprints[0].reference_field.text.position = Vector2.from_xy(10 * _MM, int(9.05 * _MM))
     lines = _recheck(board, 0.0, {"R1": "fp-R1"}, 0.1, 0.3)
     assert lines[1:] == ["Clear, but closer than asked:", "- R1: closer than asked to pad of R1"]
+
+
+def test_bezier_controls_beyond_the_chord_end_are_still_followed() -> None:
+    run = [(0.0, 0.0)]
+    label_scene._flatten_bezier((0.0, 0.0), (40.0, 0.004), (40.0, 0.004), (10.0, 0.0), run, 0)
+    # x(t) = 120 t (1 - t) + 10 t^3 peaks at t = (240 - sqrt(43200)) / 60
+    t = (240 - math.sqrt(43200)) / 60
+    peak = 120 * t * (1 - t) + 10 * t**3
+    assert max(x for x, _y in run) == pytest.approx(peak, abs=label_scene.CURVE_TOLERANCE_MM)
+
+
+def test_the_check_after_applying_reports_both_labels_of_an_overlapping_pair() -> None:
+    board = _LabelBoard(_part("R1", 10, 5, 5.0), _part("R2", 10, 15, -5.0))  # both at (10, 10)
+    lines = _recheck(board, 0.0, {"R1": "fp-R1", "R2": "fp-R2"}, 0.1, 0.3)
+    assert "- R1: overlaps label R2" in lines and "- R2: overlaps label R1" in lines

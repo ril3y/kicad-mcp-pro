@@ -190,10 +190,13 @@ def _flatten_bezier(
     """
 
     def off_chord(p: Point) -> float:
-        length = math.dist(p0, p3)
-        if length == 0:
+        """Distance from p to the chord p0-p3 as a segment (not the infinite line)."""
+        dx, dy = p3[0] - p0[0], p3[1] - p0[1]
+        span = dx * dx + dy * dy
+        if span == 0:
             return math.dist(p, p0)
-        return abs((p3[0] - p0[0]) * (p0[1] - p[1]) - (p0[0] - p[0]) * (p3[1] - p0[1])) / length
+        t = max(0.0, min(1.0, ((p[0] - p0[0]) * dx + (p[1] - p0[1]) * dy) / span))
+        return math.dist(p, (p0[0] + t * dx, p0[1] + t * dy))
 
     if depth >= 16 or max(off_chord(p1), off_chord(p2)) <= CURVE_TOLERANCE_MM:
         run.append(p3)

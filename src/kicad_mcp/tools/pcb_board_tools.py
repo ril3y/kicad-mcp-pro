@@ -196,14 +196,17 @@ def _recheck(
         own = scene.obstacles[spot.side]
         key = _find_key(own, spot.drawn, f"label {spot.reference}")
         if key is not None:
-            own.remove(key)
+            own.remove(key)  # not against itself; put back below for the others
         why = label_place.is_clear(spot.drawn, own, scene.outline, 0.0, 0.0)
+        near = None
+        if why is None:
+            near = label_place.is_clear(spot.drawn, own, scene.outline, clearance, edge_clearance)
+        if key is not None:
+            own.add(spot.drawn, f"label {spot.reference}")
         if why is not None:
             overlapping.append(f"{ref}: overlaps {why}")
-            continue
-        why = label_place.is_clear(spot.drawn, own, scene.outline, clearance, edge_clearance)
-        if why is not None:
-            close.append(f"{ref}: closer than asked to {why}")
+        elif near is not None:
+            close.append(f"{ref}: closer than asked to {near}")
     if not (overlapping or close or unchecked):
         return [f"Checked after applying: all {len(moved)} moved label(s) are clear."]
     lines = ["Checked after applying (look before saving):"]
