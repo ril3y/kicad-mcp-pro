@@ -133,3 +133,87 @@ def test_the_layer_budget_refusal_is_retried_with_a_larger_cell_too() -> None:
     client = Budget(limit_nm=100_000)
     grid = route.clearance_map("N1", ["F_Cu"], cell_mm=0.05, client=client)  # type: ignore[arg-type]
     assert client.cells == [50_000, 100_000] and grid["cell_nm"] == 100_000
+
+
+def test_an_area_within_four_million_cells_but_over_the_layer_budget_is_refused_here() -> None:
+    client = _AreaClient(limit_nm=0)
+    with pytest.raises(ValueError, match="sixteen million"):
+        route.clearance_map(
+            "N1",
+            ["F_Cu", "In1_Cu", "In2_Cu", "B_Cu"],
+            cell_mm=0.025,
+            area=(0.0, 0.0, 49.0, 49.0),
+            client=client,  # type: ignore[arg-type]
+        )
+    assert client.cells == []
+
+
+class _BudgetBoard:
+    """A 180 mm board answered as KiCad does: at most four million cells a map and
+    sixteen million over the layers and the via map."""
+
+    def __init__(self, hard_at: tuple[int, int]) -> None:
+        self.requests: list[tuple[int, bool]] = []
+        self.hard_at = hard_at  # (column, row) of a pad, at a 0.2 mm cell
+
+    def send(self, request: object, response_cls: type) -> object:
+        cell = request.cell.value_nm  # type: ignore[attr-defined]
+        side = 180_000_000 // cell + 1
+        maps = len(request.layers) + (1 if request.include_vias else 0)  # type: ignore[attr-defined]
+        if side * side > 4_000_000:
+            raise RuntimeError("the grid would have more than four million cells")
+        if side * side * maps > 16_000_000:
+            raise RuntimeError("the layers together would need more than sixteen million cells")
+        self.requests.append((cell, bool(request.ignore_tracks)))  # type: ignore[attr-defined]
+        response = response_cls()
+        response.cell.value_nm = cell
+        response.columns = response.rows = side
+        response.track_width.value_nm = 200_000
+        scale = 200_000 // cell
+        index = self.hard_at[1] * scale * side + self.hard_at[0] * scale
+        for _ in request.layers:  # type: ignore[attr-defined]
+            data = bytearray(side * side)
+            data[index] = 1
+            response.layers.add().blocked = bytes(data)
+        if request.include_vias:  # type: ignore[attr-defined]
+            response.via_blocked = bytes(side * side)
+        return response
+
+
+def test_the_two_maps_of_a_rip_up_plan_are_one_grid() -> None:
+    """Four layers and vias need a 0.2 mm cell; the hard map alone would fit at 0.1."""
+    client = _BudgetBoard(hard_at=(450, 500))
+    costs = {name: 1.0 for name in ("F_Cu", "In1_Cu", "In2_Cu", "B_Cu")}
+    plan = route.plan_connection(
+        "N1",
+        (80.0, 100.0, "F_Cu"),
+        (100.0, 100.0, "F_Cu"),
+        layer_costs=costs,
+        rip_up=True,
+        cell_mm=0.1,
+        client=client,  # type: ignore[arg-type]
+    )
+    assert client.requests == [(200_000, False), (200_000, True)]
+    # The pad at (90, 100) mm, on the straight line, is gone around and not ripped up.
+    assert plan["ok"] and not plan["through"]
+    assert plan["length_mm"] > 20.0
+
+
+def test_a_rip_up_plan_stops_when_the_two_maps_differ() -> None:
+    class Shifted(_BudgetBoard):
+        def send(self, request: object, response_cls: type) -> object:
+            response = super().send(request, response_cls)
+            if request.ignore_tracks:  # type: ignore[attr-defined]
+                response.origin.x_nm = 100_000
+            return response
+
+    with pytest.raises(RuntimeError, match="different grids"):
+        route.plan_connection(
+            "N1",
+            (80.0, 100.0, "F_Cu"),
+            (100.0, 100.0, "F_Cu"),
+            layer_costs={"F_Cu": 1.0},
+            rip_up=True,
+            cell_mm=0.2,
+            client=Shifted(hard_at=(450, 500)),  # type: ignore[arg-type]
+        )

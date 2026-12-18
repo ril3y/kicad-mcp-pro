@@ -289,10 +289,15 @@ def clearance_map(
         if width_nm <= 0 or height_nm <= 0 or cell_nm <= 0:
             raise ValueError("the area needs a width, a height and a cell above zero")
         expected = (x_nm, y_nm, width_nm // cell_nm + 1, height_nm // cell_nm + 1)
-        if expected[2] * expected[3] > _MAX_CELLS:
+        maps = len(layers) + (1 if include_vias else 0)
+        if (
+            expected[2] * expected[3] > _MAX_CELLS
+            or expected[2] * expected[3] * maps > 4 * _MAX_CELLS
+        ):
             raise ValueError(
                 f"an area of {area[2]} x {area[3]} mm at a {cell_mm} mm cell has more than "
-                "four million cells; use a smaller area or a larger cell"
+                "four million cells (or sixteen million over its layers); use a smaller "
+                "area, a larger cell or fewer layers"
             )
         request.area.position.x_nm, request.area.position.y_nm = x_nm, y_nm
         request.area.size.x_nm, request.area.size.y_nm = width_nm, height_nm
@@ -382,15 +387,23 @@ def plan_connection(
     )
     hard = None
     if rip_up:
+        # At the cell the full map ended up with (it may have been enlarged to fit
+        # KiCad's limits): the two maps are indexed as one grid.
         hard = clearance_map(
             net_name,
             layers,
-            cell_mm=cell_mm,
+            cell_mm=full["cell_nm"] / 1e6,
             width_mm=width_mm,
             include_vias=False,
             ignore_tracks=True,
             client=client,
         )
+        same = ("origin_nm", "cell_nm", "columns", "rows")
+        if any(hard[key] != full[key] for key in same):
+            raise RuntimeError(
+                "KiCad answered the two clearance maps of a rip-up plan on different "
+                "grids; nothing was planned or removed. Try a larger cell_mm."
+            )
     cell = full["cell"]
     origin_x, origin_y = full["origin"]
     hard_layers: list[bytes] | None = None

@@ -617,11 +617,12 @@ def delete_items_confirmed(
 def create_items_confirmed(
     items: list[Any],
     transaction: Callable[[], Any],
-) -> tuple[int, list[str]]:
+) -> tuple[list[bool], list[str]]:
     """Ask KiCad to create the items and read its answer for each.
 
-    Returns how many it confirmed and, for the rest, why not (one text per item, or
-    one for the request). kipy's create_items drops these statuses.
+    Returns, item by item, whether KiCad confirmed it, and why not for the rest
+    (one text per item, or one for the request). An item KiCad did not answer for
+    is not confirmed. kipy's create_items drops these statuses.
     """
     from kipy.proto.common.commands.editor_commands_pb2 import (
         CreateItems,
@@ -639,15 +640,17 @@ def create_items_confirmed(
     problems: list[str] = []
     if response.status != ItemRequestStatus.IRS_OK:
         problems.append(f"request {ItemRequestStatus.Name(response.status)}")
-    confirmed = 0
-    for result in response.created_items:
+    # KiCad answers in the order of the request.
+    results = list(response.created_items)
+    confirmed = [False] * len(items)
+    for index, result in enumerate(results[: len(items)]):
         if result.status.code == ItemStatusCode.ISC_OK:
-            confirmed += 1
+            confirmed[index] = True
         else:
             reason = result.status.error_message or ItemStatusCode.Name(result.status.code)
             problems.append(reason)
-    if confirmed + len(problems) < len(items) and response.status == ItemRequestStatus.IRS_OK:
-        problems.append(f"{len(items) - confirmed - len(problems)} item(s) not answered for")
+    if len(results) < len(items):
+        problems.append(f"{len(items) - len(results)} item(s) not answered for")
     return confirmed, problems
 
 
@@ -659,18 +662,20 @@ def stub_reach(
     stub_limit_nm: int,
     via_target_nm: int = 0,
     via_limit_nm: int = 0,
-) -> tuple[int, bool]:
+) -> tuple[int, bool, bool]:
     """How far a straight stub may run out of a pad, on a clearance map's own samples.
 
     ``unit`` is the direction, (+-1, 0) or (0, +-1). Returns the distance from the pad
     centre (nm) of the furthest usable sample, and whether a via fits there. The
     distance is always that of a sampled point, so what is drawn is what was tested.
     Every sample from the pad centre outward is tested, not only those past the pad.
-    When the map is not lined up with the pad (a whole-board map), the two grid
-    lines either side of the stub's line must both be clear.
+    When the map is not lined up with the pad (a whole-board map), the stub's own
+    line is not sampled: the two grid lines either side of it must both be clear,
+    which is a close check for a track but not a proof, and no via is offered.
 
     A via is looked for from ``via_target_nm`` to ``via_limit_nm`` (0 = no via);
-    without one the stub stops at ``stub_limit_nm``.
+    without one the stub stops at ``stub_limit_nm``. The third value says whether
+    the map was lined up with the pad, so that the stub's own line was tested.
     """
     cell = int(grid["cell_nm"])
     origin_x, origin_y = grid["origin_nm"]
@@ -683,9 +688,10 @@ def stub_reach(
     lateral = (pad_nm[1] - origin_y) if along_x else (pad_nm[0] - origin_x)
     count_along, count_lateral = (columns, rows) if along_x else (rows, columns)
     low = lateral // cell
-    laterals = [low] if lateral % cell == 0 else [low, low + 1]
+    exact = lateral % cell == 0
+    laterals = [low] if exact else [low, low + 1]
     if any(not 0 <= index < count_lateral for index in laterals):
-        return 0, False
+        return 0, False, exact
 
     def cells(step: int) -> list[int]:
         return [
@@ -707,13 +713,14 @@ def stub_reach(
             plain = distance
         if (
             via_limit_nm
+            and exact
             and distance >= via_target_nm
             and len(via_blocked) > max(here)
             and not any(via_blocked[index] for index in here)
         ):
-            return distance, True
+            return distance, True, exact
         step += sign
-    return plain, False
+    return plain, False, exact
 
 
 def _format_selection_id(item: object) -> str:

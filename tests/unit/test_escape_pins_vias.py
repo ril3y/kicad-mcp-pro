@@ -47,13 +47,14 @@ class _Board:
     def __init__(self) -> None:
         self.created: list[Any] = []
         self.refuse: tuple[type, ...] = ()
+        self.answer_first_only = False
         self.document = DocumentSpecifier()
         self.client = SimpleNamespace(send=self._send)
 
     def _send(self, command: Any, response_cls: type) -> Any:  # noqa: ANN401
         response = response_cls()
         response.status = ItemRequestStatus.IRS_OK
-        for packed in command.items:
+        for packed in command.items[: 1 if self.answer_first_only else None]:
             item = unwrap(packed)
             result = response.created_items.add()
             if isinstance(item, self.refuse):
@@ -248,12 +249,36 @@ async def test_an_older_kicad_is_tested_either_side_of_the_line_and_says_so(
     done = await _escape()
     assert maps.calls[0]["area"] is not None and "area" not in maps.calls[1]
     assert "cannot map a part of the board" in done
+    assert "not on their own line, and got no via. Run DRC to confirm them: U2.1." in done
     # The grid lines at y = 49.00 and 49.05 are both tested; one of them is too close
     # to a neighbour, so the stub stops short of it, at a point of the grid.
     assert {y for _, y in maps.grids[-1]["blocked"]["F_Cu"].asked} == {49_000_000, 49_050_000}
     (track,) = board.created
     assert track.end.x < 55_000_000 and track.end.x % 50_000 == 0
     assert track.end.y == 49_035_000
+
+
+@pytest.mark.anyio
+async def test_no_via_is_placed_on_a_line_the_map_did_not_test(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both grid lines either side can be clear while the point between is not."""
+    board = _board_with([_pad("1", "N1", 53.5, 49.05)], monkeypatch)
+    _Maps(
+        monkeypatch,
+        via_blocked=lambda x, y: ((x - 55.598) ** 2 + (y - 49.05) ** 2) ** 0.5 < 0.5,
+        area_supported=False,
+    )
+    done = await _escape(vias=True, cell_mm=0.1)
+    assert [type(item) for item in board.created] == [Track]
+    assert "0 stub(s) end in a via." in done and "got no via" in done
+
+    # On a line of the whole-board grid the pin is tested exactly, and may have a via.
+    board = _board_with([_pad("1", "N1", 53.5, 49.0)], monkeypatch)
+    _Maps(monkeypatch, area_supported=False)
+    done = await _escape(vias=True, cell_mm=0.1)
+    assert [type(item) for item in board.created] == [Track, Via]
+    assert "Run DRC to confirm" not in done
 
 
 @pytest.mark.anyio
@@ -332,15 +357,55 @@ async def test_a_pad_on_the_back_gets_its_stub_on_the_back(
 
 
 @pytest.mark.anyio
-async def test_an_item_kicad_refuses_is_not_counted(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_refused_via_is_not_counted(board: _Board, monkeypatch: pytest.MonkeyPatch) -> None:
     _Maps(monkeypatch)
     board.refuse = (Via,)
     done = await _escape(vias=True)
-    assert "0 stub(s) end in a via." in done
+    assert "Escaped 4 pin(s)" in done and "0 stub(s) end in a via." in done
     assert "KiCad did not confirm every item for: U2.1 (refused for the test)" in done
+    assert "pcb_refill_zones" not in done and "No room for a via" not in done
     assert [type(item) for item in board.created] == [Track] * 4
+
+
+@pytest.mark.anyio
+async def test_a_refused_track_is_not_an_escaped_pin_and_its_via_is_named(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _Maps(monkeypatch)
+    board.refuse = (Track,)
+    done = await _escape(vias=True)
+    assert "Escaped 0 pin(s)" in done and "0 stub(s) end in a via." in done
+    assert "A via was created without its stub" in done and "U2.1, U2.2, U2.3, U2.4." in done
+    assert "Run pcb_refill_zones() next" in done and "pcb_save" in done
+    assert [type(item) for item in board.created] == [Via] * 4
+
+    board.created.clear()
+    done = await _escape()  # plain stubs, all refused
+    assert "Escaped 0 pin(s)" in done and board.created == []
+
+
+@pytest.mark.anyio
+async def test_an_item_kicad_does_not_answer_for_is_not_counted(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _Maps(monkeypatch)
+    board.answer_first_only = True
+    done = await _escape(vias=True)
+    assert "Escaped 4 pin(s)" in done and "0 stub(s) end in a via." in done
+    assert "U2.1 (1 item(s) not answered for)" in done
+
+
+@pytest.mark.anyio
+async def test_one_pads_width_is_not_carried_to_the_next_pad_of_the_net(
+    sample_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    narrow = _pad("1", "N1", 53.5, 49.0)
+    narrow.padstack.copper_layers[0].size = _point(1.5, 0.15)
+    for pads in ([narrow, _pad("2", "N1", 53.5, 49.5)], [_pad("2", "N1", 53.5, 49.5), narrow]):
+        board = _board_with(pads, monkeypatch)
+        _Maps(monkeypatch, net_width=0.3)
+        await _escape()
+        assert sorted(item.width for item in board.created) == [150_000, 300_000]
 
 
 @pytest.mark.anyio

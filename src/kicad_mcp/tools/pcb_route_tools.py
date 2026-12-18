@@ -288,7 +288,12 @@ def register(mcp: FastMCP) -> None:
                     cell_mm=cell_mm,
                 )
             if not plan["ok"] and width_mm == 0 and min_width == 0 and plan.get("width", 0) > 0.21:
-                # A wide net often cannot leave a fine-pitch pad; plan it at 0.2 mm.
+                # A wide net often cannot leave a fine-pitch pad; plan it at 0.2 mm,
+                # and say so: it is narrower than the net's own width.
+                outcome["width_note"] = (
+                    f"{net} could not be planned at its own {plan['width']} mm; drawn at "
+                    "0.2 mm. Pass width_mm, or min_width_mm in net_rules, to choose another."
+                )
                 width_mm = 0.2
                 plan = plan_connection(
                     net,
@@ -667,10 +672,11 @@ def register(mcp: FastMCP) -> None:
             (nm_to_mm(track.end.x), nm_to_mm(track.end.y), str(track.net.name))
             for track in cast(Iterable[Any], board.get_tracks())
         ]
-        made = skipped = with_via = 0
+        made = skipped = with_via = vias_landed = 0
         fine_maps = True
         margin_mm = 3.0
-        widths: dict[str, float] = {}  # the stub width settled for a net
+        inexact: list[str] = []
+        lone_vias: list[str] = []
         blocked: list[str] = []
         no_via: list[str] = []
         unsupported: list[str] = []
@@ -737,7 +743,9 @@ def register(mcp: FastMCP) -> None:
                 # the whole-board map tests grid lines up to half a cell to the side.
                 # The map is asked for again when it was not probed at the width the
                 # stub will have, or does not reach as far as a via may go.
-                width_mm = widths.get(net_name, 0.0)
+                # Each pad starts from the net's own width: the width chosen for one
+                # pad is not carried to the next pad of the net.
+                width_mm = 0.0
                 for _ in range(4):
                     grid = None
                     if fine_maps:
@@ -790,8 +798,7 @@ def register(mcp: FastMCP) -> None:
                         margin_mm = reach_needed - half - length_mm + 0.5
                 else:
                     raise RuntimeError("KiCad did not map the pin at the stub's width")
-                widths[net_name] = stub_width
-                reach_nm, via_fits = stub_reach(
+                reach_nm, via_fits, exact = stub_reach(
                     grid,
                     layer_name,
                     pad_nm,
@@ -825,22 +832,38 @@ def register(mcp: FastMCP) -> None:
                     items.append(via)
                 confirmed, problems = create_items_confirmed(items, board_transaction)
             except Exception as exc:  # noqa: BLE001 - report what was done so far
-                failure = f"Stopped at {name}: {exc}"
+                failure = (
+                    f"Stopped at {name}: {exc}. If KiCad had already been asked to create "
+                    "its stub, check the board for it."
+                )
                 break
             if problems:
                 unconfirmed.append(f"{name} ({'; '.join(problems)})")
-            if confirmed:
+            track_made = confirmed[0]
+            via_made = via_fits and confirmed[1]
+            if track_made:
                 made += 1
-            if via_fits and confirmed == len(items):
-                with_via += 1
-            elif vias and not via_fits:
+                if not exact:
+                    inexact.append(name)
+            if via_made:
+                vias_landed += 1
+                if track_made:
+                    with_via += 1
+                else:
+                    lone_vias.append(name)
+            elif vias and track_made and not via_fits:
                 no_via.append(name)
         lines = [
             f"Escaped {made} pin(s); left {skipped} alone (connected, skipped nets, exposed pads)."
         ]
         if vias:
             lines.append(f"{with_via} stub(s) end in a via.")
-        if with_via:
+        if lone_vias:
+            lines.append(
+                f"A via was created without its stub (KiCad refused the track), remove or "
+                f"connect it: {', '.join(lone_vias)}."
+            )
+        if vias_landed:
             lines.append(
                 "Run pcb_refill_zones() next: filled zones on other layers do not yet "
                 "clear the new vias, and DRC reports that as clearance errors."
@@ -857,11 +880,17 @@ def register(mcp: FastMCP) -> None:
             lines.append(failure)
         if not fine_maps:
             lines.append(
-                "This KiCad build cannot map a part of the board, so the stubs were checked "
-                f"on the whole-board grid ({cell_mm} mm or coarser): a stub that only just "
+                "This KiCad build cannot map a part of the board, so the pins were checked "
+                f"on the whole-board grid ({cell_mm} mm or coarser). A stub that only just "
                 "fits may have been refused."
             )
-        if made or unconfirmed:
+        if inexact:
+            lines.append(
+                "These stubs do not lie on a line of that grid: they were checked on the "
+                "grid lines either side, not on their own line, and got no via. Run DRC "
+                f"to confirm them: {', '.join(inexact)}."
+            )
+        if made or unconfirmed or vias_landed:
             lines.append(hint)
         return "\n".join(lines)
 
