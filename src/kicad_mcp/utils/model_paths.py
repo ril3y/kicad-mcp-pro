@@ -9,6 +9,7 @@ say whether a path points at a file on this machine, and rewrite the entries in 
 
 from __future__ import annotations
 
+import math
 import os
 import platform
 import re
@@ -277,14 +278,38 @@ def _xyz(key: str, values: tuple[float, float, float]) -> str:
     return f"({key} (xyz {' '.join(_number(value) for value in values)}))"
 
 
+def _transform_children(block: str) -> dict[str, tuple[int, int, tuple[float, float, float]]]:
+    """Span and values of each placement list that is a direct child of the entry.
+
+    Only whole direct children count, so text inside the file name (or anywhere
+    deeper) that looks like a placement list is never read or rewritten.
+    """
+    _head, children = top_level_blocks(block, "A model entry")
+    found: dict[str, tuple[int, int, tuple[float, float, float]]] = {}
+    for start, end, child, _a in children:
+        if child in _XYZ and child not in found:
+            match = _XYZ[child].fullmatch(block[start:end])
+            if match:
+                values = (float(match.group(1)), float(match.group(2)), float(match.group(3)))
+                found[child] = (start, end, values)
+    return found
+
+
+def check_transform(transform: Transform) -> None:
+    """Raise ``ValueError`` for values that cannot be written as given."""
+    for key, values in transform.items():
+        for value in values:
+            if not math.isfinite(value):
+                raise ValueError(f"{key} holds a value that is not a number")
+            if value and float(_number(value)) == 0:
+                raise ValueError(f"{key} value {value:g} is too small to be stored")
+        if key == "scale" and any(float(_number(value)) == 0 for value in values):
+            raise ValueError("a scale of 0 would hide the model")
+
+
 def model_transform(block: str) -> Transform:
     """The offset, scale and rotation written in one ``(model ...)`` entry."""
-    found: Transform = {}
-    for key, pattern in _XYZ.items():
-        match = pattern.search(block)
-        if match:
-            found[key] = (float(match.group(1)), float(match.group(2)), float(match.group(3)))
-    return found
+    return {key: values for key, (_s, _e, values) in _transform_children(block).items()}
 
 
 def footprint_models(text: str) -> list[tuple[str, Transform]]:
@@ -397,13 +422,15 @@ def rewrite_board_models(
         if key in transforms:
             seen.add(key)
             block = text[model.block_start : model.block_end]
+            check_transform(transforms[key])
+            present = _transform_children(block)
             for name, values in transforms[key].items():
-                match = _XYZ[name].search(block)
-                if match:
+                if name in present:
+                    child_start, child_end, _old = present[name]
                     edits.append(
                         (
-                            model.block_start + match.start(),
-                            model.block_start + match.end(),
+                            model.block_start + child_start,
+                            model.block_start + child_end,
                             _xyz(name, values),
                         )
                     )
@@ -422,6 +449,7 @@ def rewrite_board_models(
         close = end - 1  # the footprint's closing bracket
         placed: Transform = {"offset": (0, 0, 0), "scale": (1, 1, 1), "rotate": (0, 0, 0)}
         placed.update(transforms.get((ordinal, counts.get(ordinal, 0)), {}))
+        check_transform(placed)
         entry = (
             f"\t(model {_sexpr_string(path)}\n\t\t\t{_xyz('offset', placed['offset'])}\n"
             f"\t\t\t{_xyz('scale', placed['scale'])}\n"

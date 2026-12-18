@@ -11,6 +11,9 @@ import pytest
 from google.protobuf.any_pb2 import Any as AnyProto
 from kipy.board_types import FootprintInstance
 from kipy.proto.board import board_types_pb2
+from kipy.proto.common.commands.editor_commands_pb2 import ItemStatusCode, UpdateItemsResponse
+from kipy.proto.common.types import DocumentSpecifier
+from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
 
 from tests.conftest import call_tool_text
 
@@ -19,6 +22,7 @@ _MM = 1_000_000
 
 def _footprint(reference: str, x_mm: float, y_mm: float, *user: str) -> FootprintInstance:
     proto = board_types_pb2.FootprintInstance()
+    proto.id.value = f"fp-{reference}-{x_mm}-{y_mm}"
     proto.position.x_nm, proto.position.y_nm = int(x_mm * _MM), int(y_mm * _MM)
     for field, value, visible in (
         (proto.reference_field, reference, True),
@@ -42,27 +46,46 @@ def _footprint(reference: str, x_mm: float, y_mm: float, *user: str) -> Footprin
 
 
 class _Board:
-    """Keeps footprints; an update replaces the stored copy, as KiCad does."""
+    """Answers UpdateItems as KiCad does: one status per item, a refused item echoed."""
 
     def __init__(self, *footprints: FootprintInstance, keep_angle: bool = False) -> None:
         self.footprints = list(footprints)
         self.updates = 0
         self.keep_angle = keep_angle  # a KiCad without the text angle fix
+        self.refuse: set[str] = set()  # references KiCad answers ISC_NONEXISTENT for
+        self.ignore_hidden = False  # KiCad says OK but keeps the field's visibility
         self.drawn_angle: dict[str, float] = {}
+        self.document = DocumentSpecifier()
+        self.client = SimpleNamespace(send=self._send)
 
     def get_footprints(self) -> list[FootprintInstance]:
         return [FootprintInstance(fp.proto) for fp in self.footprints]
 
-    def update_items(self, items: list[Any]) -> list[Any]:
+    def _send(self, command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        assert response_cls is UpdateItemsResponse
         self.updates += 1
-        for item in items:
+        response = UpdateItemsResponse()
+        response.status = ItemRequestStatus.IRS_OK
+        for packed in command.items:
+            proto = board_types_pb2.FootprintInstance()
+            packed.Unpack(proto)
+            item = FootprintInstance(proto)
             ref = item.reference_field.text.value
+            result = response.updated_items.add()
+            result.item.CopyFrom(packed)
+            if ref in self.refuse:
+                result.status.code = ItemStatusCode.ISC_NONEXISTENT
+                continue
+            result.status.code = ItemStatusCode.ISC_OK
             for index, old in enumerate(self.footprints):
-                if old.reference_field.text.value == ref:
-                    if not self.keep_angle:
-                        self.drawn_angle[ref] = item.reference_field.text.attributes.angle
-                    self.footprints[index] = FootprintInstance(item.proto)
-        return items
+                if old.proto.id.value != proto.id.value:
+                    continue
+                if self.ignore_hidden:
+                    proto.reference_field.visible = old.proto.reference_field.visible
+                if not self.keep_angle:
+                    self.drawn_angle[ref] = item.reference_field.text.attributes.angle
+                self.footprints[index] = FootprintInstance(proto)
+        return response
 
     def get_item_bounding_box(self, text: Any) -> Any:  # noqa: ANN401
         angle = self.drawn_angle.get(text.value, 0.0)
@@ -193,12 +216,24 @@ async def test_set_field_position_batch_is_one_update(live: Any) -> None:  # noq
 @pytest.mark.parametrize(
     ("moves", "complaint"),
     [
-        ([{"reference": "R9", "x_mm": 1, "y_mm": 1}, {"reference": "Z1"}], "no footprint 'Z1'"),
+        (
+            [{"reference": "R9", "x_mm": 1, "y_mm": 1}, {"reference": "Z1", "angle": 0}],
+            "no footprint 'Z1'",
+        ),
         ([{"reference": "R9", "field": "Nope", "x_mm": 1, "y_mm": 1}], "has no field 'Nope'"),
         ([{"reference": "R9", "x_mm": 1}], "give x_mm and y_mm together"),
         ([{"reference": "R9", "justify": "upwards"}], "justify 'upwards'"),
         ([{"reference": "R9", "layer": "Nonsense"}], "moves[1]"),
         ([{"reference": "R9", "x": 1}], "unknown key(s) x"),
+        ([{"reference": "R9", "hidden": "false"}], "hidden must be true or false"),
+        ([{"reference": "R9", "relative": "false", "x_mm": 1, "y_mm": 1}], "relative must be"),
+        ([{"reference": "R9", "angle": float("nan")}], "angle must be a finite number"),
+        ([{"reference": "R9", "x_mm": "2", "y_mm": 1}], "x_mm must be a number"),
+        ([{"reference": "R9"}], "nothing to change"),
+        (
+            [{"reference": "R9", "x_mm": 1, "y_mm": 1}, {"reference": "R9", "angle": 90}],
+            "R9 Reference is named twice",
+        ),
         ([{"reference": "D1", "x_mm": 1, "y_mm": 1}], "more than one footprint is called 'D1'"),
     ],
 )
@@ -214,6 +249,58 @@ async def test_set_field_position_changes_nothing_when_an_entry_is_wrong(
     assert result.startswith("Nothing was changed.")
     assert complaint in result
     assert board.updates == 0
+    assert all(fp.reference_field.visible for fp in board.footprints)
+
+
+@pytest.mark.anyio
+async def test_an_empty_moves_list_does_not_fall_back_to_the_other_arguments(
+    live: Any,  # noqa: ANN401
+) -> None:
+    board = _Board(_footprint("R9", 10, 20))
+    server = live(board)
+
+    result = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "hidden": True, "moves": []}
+    )
+    assert result.startswith("Nothing was changed.")
+    assert board.updates == 0 and board.footprints[0].reference_field.visible
+
+
+@pytest.mark.anyio
+async def test_set_field_position_reports_what_kicad_refused_or_ignored(
+    live: Any,  # noqa: ANN401
+) -> None:
+    board = _Board(_footprint("R9", 10, 20), _footprint("C1", 30, 40))
+    board.refuse = {"C1"}
+    server = live(board)
+
+    result = await call_tool_text(
+        server,
+        "pcb_set_field_position",
+        {
+            "moves": [
+                {"reference": "R9", "x_mm": 1, "y_mm": 1},
+                {"reference": "C1", "x_mm": 2, "y_mm": 2},
+            ]
+        },
+    )
+    assert "Updated 1 of 2 field(s) on 1 footprint(s)" in result
+    assert "C1 Reference: KiCad did not confirm the update" in result
+    assert "ISC_NONEXISTENT" in result
+    assert 'R9 Reference "R9": at (1.000, 1.000) mm' in result
+
+    board.refuse = {"R9", "C1"}
+    refused = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "x_mm": 5, "y_mm": 5}
+    )
+    assert "Updated 0 of 1" in refused and "pcb_save()" not in refused
+
+    board.refuse = set()
+    board.ignore_hidden = True
+    ignored = await call_tool_text(
+        server, "pcb_set_field_position", {"reference": "R9", "hidden": True}
+    )
+    assert "Updated 0 of 1" in ignored and "NOT as asked: hidden" in ignored
 
 
 @pytest.mark.anyio
@@ -224,5 +311,5 @@ async def test_set_field_position_says_when_kicad_did_not_turn_the_text(live: An
         server, "pcb_set_field_position", {"reference": "R9", "angle": 90}
     )
     assert "angle 90" in result
-    assert "still draws and saves the old one for: R9 Reference" in result
+    assert "does not match that angle for: R9 Reference" in result
     assert "box 8.500,18.500 - 11.500,19.500" in result  # the box as really drawn

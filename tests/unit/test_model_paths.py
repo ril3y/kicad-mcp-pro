@@ -211,6 +211,7 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
     sample_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from contextlib import contextmanager
+    from types import SimpleNamespace
 
     from google.protobuf.any_pb2 import Any as AnyProto
     from kipy.board_types import FootprintInstance
@@ -238,23 +239,17 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
         def get_footprints(self) -> list[FootprintInstance]:
             return footprints
 
-        def update_items(self, items: list[object]) -> list[object]:
-            sent.extend(items)
-            return list(items)
-
     board = Board()
+
+    board.client = SimpleNamespace(send=_update_answerer(footprints, sent))  # type: ignore[attr-defined]
 
     @contextmanager
     def transaction():  # noqa: ANN202
         yield board
 
     monkeypatch.setattr(pcb_models, "get_board", lambda: board)
-    from types import SimpleNamespace
 
-    board.document = SimpleNamespace(  # type: ignore[attr-defined]
-        project=SimpleNamespace(path=f"{sample_project}/", name="demo"),
-        board_filename="demo.kicad_pcb",
-    )
+    board.document = _document(sample_project)  # type: ignore[attr-defined]
     monkeypatch.setattr(
         "kicad_mcp.ipc.open_documents.open_documents",
         lambda kind, **_: [board.document],  # type: ignore[attr-defined]
@@ -283,6 +278,41 @@ async def test_remap_tool_edits_the_open_board_over_ipc(
     assert (model.filename, model.scale.x_nm, model.opacity) == ("${KIPRJMOD}/j.step", 1.0, 1.0)
     # The file on disk is left alone when the board is open in KiCad.
     assert (sample_project / "demo.kicad_pcb").read_text(encoding="utf-8") == file_before
+
+
+def _document(project: Path) -> Any:  # noqa: ANN401 - kipy DocumentSpecifier
+    from kipy.proto.common.types import DocumentSpecifier
+
+    document = DocumentSpecifier(board_filename="demo.kicad_pcb")
+    document.project.path = f"{project}/"
+    document.project.name = "demo"
+    return document
+
+
+def _update_answerer(footprints: list[Any], sent: list[Any], refuse: tuple[str, ...] = ()) -> Any:  # noqa: ANN401
+    """A client.send that answers UpdateItems as KiCad does."""
+    from kipy.board_types import FootprintInstance
+    from kipy.proto.board import board_types_pb2
+    from kipy.proto.common.commands.editor_commands_pb2 import ItemStatusCode, UpdateItemsResponse
+    from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
+
+    def send(command: Any, response_cls: type) -> Any:  # noqa: ANN401
+        response = UpdateItemsResponse()
+        response.status = ItemRequestStatus.IRS_OK
+        for packed in command.items:
+            proto = board_types_pb2.FootprintInstance()
+            packed.Unpack(proto)
+            item = FootprintInstance(proto)
+            result = response.updated_items.add()
+            result.item.CopyFrom(packed)
+            if item.reference_field.text.value in refuse:
+                result.status.code = ItemStatusCode.ISC_NONEXISTENT
+            else:
+                result.status.code = ItemStatusCode.ISC_OK
+                sent.append(item)
+        return response
+
+    return send
 
 
 def _library(folder: Path, *files: str) -> Path:
@@ -587,6 +617,8 @@ async def test_set_model_tool_sets_offset_rotation_and_scale_in_the_file(
     for args, complaint in (
         ({"reference": "U6", "offset_mm": [1, 2]}, "offset_mm needs three numbers"),
         ({"reference": "U6", "scale": [1, 0, 1]}, "scale of 0"),
+        ({"reference": "U6", "scale": [1e-7, 1, 1]}, "too small to be stored"),
+        ({"reference": "U6", "offset_mm": [float("nan"), 0, 0]}, "not a number"),
         ({"reference": "U6"}, "Give a path"),
         ({"reference": "U6", "index": 1, "offset_mm": [1, 1, 1]}, "give a path to add one"),
     ):
@@ -680,19 +712,16 @@ async def test_set_model_tool_sets_the_placement_on_the_open_board(
     sent: list[Any] = []
 
     class Board:
-        document = SimpleNamespace(
-            project=SimpleNamespace(path=f"{sample_project}/", name="demo"),
-            board_filename="demo.kicad_pcb",
-        )
+        document = _document(sample_project)
 
         def get_footprints(self) -> list[FootprintInstance]:
             return footprints
 
-        def update_items(self, items: list[Any]) -> list[Any]:
-            sent.extend(items)
-            return list(items)
-
     board = Board()
+    refused: list[str] = []
+    board.client = SimpleNamespace(  # type: ignore[attr-defined]
+        send=lambda c, r: _update_answerer(footprints, sent, tuple(refused))(c, r)
+    )
 
     @contextmanager
     def transaction():  # noqa: ANN202
@@ -716,3 +745,37 @@ async def test_set_model_tool_sets_the_placement_on_the_open_board(
     assert (got.offset.x_nm, got.offset.y_nm, got.offset.z_nm) == (0.0, 0.0, 0.5)
     assert (got.scale.x_nm, got.scale.z_nm) == (2.0, 2.0)
     assert (got.filename, got.rotation.z_nm) == ("a.wrl", -90.0)  # kept
+
+    refused.append("U6")
+    no = await call_tool_text(
+        server, "pcb_set_footprint_model", {"reference": "U6", "offset_mm": [1, 1, 1]}
+    )
+    assert no.startswith("3D model not changed: KiCad did not confirm the update")
+    assert "ISC_NONEXISTENT" in no
+
+
+def test_placement_inside_a_file_name_is_never_read_or_rewritten() -> None:
+    board = """(kicad_pcb
+\t(version 20250114)
+\t(footprint "L:A"
+\t\t(property "Reference" "A1" (at 0 0 0))
+\t\t(model "a (offset (xyz 1 2 3)).step" (offset (xyz 4 5 6)) (rotate (xyz 0 0 0)))
+\t)
+\t(footprint "L:B"
+\t\t(property "Reference" "B1" (at 0 0 0))
+\t\t(model "b.step" (offset (xyz 9 9 9)))
+\t)
+)
+"""
+    assert _transforms(board)[("A1", 0)]["offset"] == (4.0, 5.0, 6.0)
+    new_text = model_paths.rewrite_board_models(
+        board, {(0, 0): "c (offset (xyz 0 0 0)).step"}, transforms={(0, 0): {"offset": (7, 8, 9)}}
+    )
+    models = model_paths.board_models(new_text)
+    assert models[0].path == "c (offset (xyz 0 0 0)).step"
+    assert _transforms(new_text)[("A1", 0)]["offset"] == (7.0, 8.0, 9.0)
+    assert _transforms(new_text)[("B1", 0)]["offset"] == (9.0, 9.0, 9.0)
+    library = '(footprint "A"\n\t(model "x (offset (xyz 1 1 1)).wrl" (offset (xyz 2 2 2)))\n)\n'
+    assert model_paths.footprint_models(library) == [
+        ("x (offset (xyz 1 1 1)).wrl", {"offset": (2.0, 2.0, 2.0)})
+    ]

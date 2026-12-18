@@ -23,7 +23,7 @@ from ..connection import KiCadConnectionError, board_transaction, get_board
 from ..utils import model_paths
 from ..utils.files import write_atomic
 from .metadata import headless_compatible
-from .pcb import _footprint_file
+from .pcb import _footprint_file, update_items_confirmed
 
 logger = structlog.get_logger(__name__)
 
@@ -136,8 +136,12 @@ def _apply_live(
     changes: dict[tuple[int, int], str],
     add: dict[int, str],
     transforms: dict[tuple[int, int], model_paths.Transform] | None = None,
-) -> int:
-    """Set the paths on the open board; return how many footprints KiCad took back."""
+) -> tuple[int, int, list[str]]:
+    """Set the models on the open board.
+
+    Returns how many footprints KiCad confirmed, how many were sent, and what it
+    said about the rest.
+    """
     from kipy.board_types import Footprint3DModel
     from kipy.geometry import Vector3D
 
@@ -170,9 +174,8 @@ def _apply_live(
         footprint = footprints[ordinal]
         place(footprint.definition.models[index], transform)
         touched[ordinal] = footprint
-    with board_transaction() as live:
-        returned = live.update_items(list(touched.values()))
-    return len(list(returned or []))
+    confirmed, problems = update_items_confirmed(list(touched.values()), board_transaction)
+    return sum(confirmed), len(touched), problems
 
 
 def _unresolved(paths: Iterable[str], board_dir: Path, cli: Path, major: int) -> Counter[str]:
@@ -341,16 +344,14 @@ def register(mcp: FastMCP) -> None:
         """Apply the changes to the open board or to the file; describe the result."""
         transforms = transforms or {}
         if board is not None:
-            confirmed = _apply_live(board, footprints, changes, add, transforms)
-            wanted = len(
-                {ordinal for ordinal, _i in changes}
-                | set(add)
-                | {ordinal for ordinal, _i in transforms}
-            )
+            confirmed, wanted, problems = _apply_live(board, footprints, changes, add, transforms)
+            why = f" ({'; '.join(problems)})" if problems else ""
+            if not confirmed:
+                raise ValueError(f"KiCad did not confirm the update{why}")
             if confirmed != wanted:
                 return (
-                    f"KiCad confirmed {confirmed} of {wanted} footprint update(s); check "
-                    "the board before trying again."
+                    f"WARNING: KiCad confirmed only {confirmed} of {wanted} footprint "
+                    f"update(s){why}; check the board before trying again."
                 )
             return _PERSISTENCE_HINT
         if text is None:
@@ -506,8 +507,10 @@ def register(mcp: FastMCP) -> None:
             if len(values) != 3:
                 return f"3D model not changed: {name} needs three numbers, [x, y, z]."
             transform[key] = (float(values[0]), float(values[1]), float(values[2]))
-        if "scale" in transform and 0 in transform["scale"]:
-            return "3D model not changed: a scale of 0 would hide the model."
+        try:
+            model_paths.check_transform(transform)
+        except ValueError as exc:
+            return f"3D model not changed: {exc}."
         path = path.strip()
         if not path and not transform and not from_library:
             return "Give a path, offset_mm, rotation_deg, scale or from_library."
@@ -561,6 +564,10 @@ def register(mcp: FastMCP) -> None:
             placed.update(lib_transform)
             placed.update(transform)
             transform = placed
+            try:
+                model_paths.check_transform(transform)
+            except ValueError as exc:
+                return f"3D model not changed: {library}:{name}: {exc}."
             source = f" from {library}:{name}"
         changes: dict[tuple[int, int], str] = {}
         add: dict[int, str] = {}

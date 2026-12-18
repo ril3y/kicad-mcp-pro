@@ -654,6 +654,48 @@ def create_items_confirmed(
     return confirmed, problems
 
 
+def update_items_confirmed(
+    items: list[Any],
+    transaction: Callable[[], Any],
+) -> tuple[list[bool], list[str]]:
+    """Ask KiCad to update the items and read its answer for each.
+
+    Returns, item by item, whether KiCad confirmed it, and why not for the rest.
+    KiCad echoes a refused item back with a status, and kipy's update_items drops
+    that status, so its returned list cannot tell a refusal from a success.
+    """
+    from kipy.proto.common.commands.editor_commands_pb2 import (
+        ItemStatusCode,
+        UpdateItems,
+        UpdateItemsResponse,
+    )
+    from kipy.proto.common.types.base_types_pb2 import ItemRequestStatus
+    from kipy.util.proto import pack_any
+
+    if not items:
+        return [], []
+    command = UpdateItems()
+    command.items.extend(pack_any(item.proto) for item in items)
+    with transaction() as board:
+        command.header.document.CopyFrom(board.document)
+        response = board.client.send(command, UpdateItemsResponse)
+    problems: list[str] = []
+    if response.status != ItemRequestStatus.IRS_OK:
+        problems.append(f"request {ItemRequestStatus.Name(response.status)}")
+    # KiCad answers in the order of the request.
+    results = list(response.updated_items)
+    confirmed = [False] * len(items)
+    for index, result in enumerate(results[: len(items)]):
+        if result.status.code == ItemStatusCode.ISC_OK:
+            confirmed[index] = response.status == ItemRequestStatus.IRS_OK
+        else:
+            reason = result.status.error_message or ItemStatusCode.Name(result.status.code)
+            problems.append(f"item {index + 1}: {reason}")
+    if len(results) < len(items):
+        problems.append(f"{len(items) - len(results)} item(s) not answered for")
+    return confirmed, problems
+
+
 def stub_reach(
     grid: dict[str, Any],
     layer_name: str,

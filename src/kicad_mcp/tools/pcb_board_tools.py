@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -28,6 +29,7 @@ from ..models.common import _FootprintLike
 from ..utils.layers import resolve_layer
 from ..utils.units import mm_to_nm, nm_to_mm
 from .metadata import requires_kicad_running
+from .pcb import update_items_confirmed
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text  # re-export
 
 _STANDARD_FIELDS = ("Reference", "Value", "Datasheet", "Description")
@@ -117,13 +119,92 @@ def _describe_field(field: Any, boxes: tuple[Any, Any] | None = None) -> str:  #
     else:
         x1, y1 = nm_to_mm(box.pos.x), nm_to_mm(box.pos.y)
         x2, y2 = x1 + nm_to_mm(box.size.x), y1 + nm_to_mm(box.size.y)
-        where = f"box {x1:.3f},{y1:.3f} - {x2:.3f},{y2:.3f}"
+        label = "box" if drawn is not None else "estimated box (KiCad gave no drawn box)"
+        where = f"{label} {x1:.3f},{y1:.3f} - {x2:.3f},{y2:.3f}"
     return (
         f'{_field_name(field)} "{text.value}": at ({nm_to_mm(text.position.x):.3f}, '
         f"{nm_to_mm(text.position.y):.3f}) mm, angle {attributes.angle:g}, "
         f"size {nm_to_mm(attributes.size.y):g} mm, layer {layer}, {where}"
         f"{'' if field.visible else ', hidden'}"
     )
+
+
+_MOVE_KEYS = {
+    "reference": str,
+    "field": str,
+    "x_mm": float,
+    "y_mm": float,
+    "angle": float,
+    "relative": bool,
+    "layer": str,
+    "hidden": bool,
+    "justify": str,
+}
+_CHANGE_KEYS = ("x_mm", "angle", "layer", "hidden", "justify")
+
+
+def _checked_move(entry: Any) -> dict[str, Any]:  # noqa: ANN401 - caller-supplied JSON
+    """One move with its types checked; keys that were not given are left out."""
+    if not isinstance(entry, dict):
+        raise ValueError("not an object")
+    extra = sorted(set(entry) - set(_MOVE_KEYS))
+    if extra:
+        raise ValueError(f"unknown key(s) {', '.join(map(str, extra))}")
+    want: dict[str, Any] = {}
+    for key, kind in _MOVE_KEYS.items():
+        value = entry.get(key)
+        if value is None:
+            continue
+        if kind is float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{key} must be a number")
+            if not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number")
+            value = float(value)
+        elif not isinstance(value, kind):
+            raise ValueError(f"{key} must be {'true or false' if kind is bool else 'text'}")
+        want[key] = value
+    want["reference"] = str(want.get("reference", "")).strip()
+    want["field"] = str(want.get("field", "")).strip() or "Reference"
+    want["relative"] = bool(want.get("relative", False))
+    for key in ("layer", "justify"):
+        if key in want and not want[key].strip():
+            del want[key]
+    if not want["reference"]:
+        raise ValueError("reference is missing")
+    if ("x_mm" in want) != ("y_mm" in want):
+        raise ValueError("give x_mm and y_mm together")
+    if not any(key in want for key in _CHANGE_KEYS):
+        raise ValueError(
+            f"{want['reference']}: nothing to change (give x_mm/y_mm, angle, layer, hidden "
+            "or justify)"
+        )
+    return want
+
+
+def _differences(field: Any, want: dict[str, Any]) -> list[str]:  # noqa: ANN401 - kipy Field
+    """What KiCad's field does not show of the change asked for."""
+    differs: list[str] = []
+    attributes = field.text.attributes
+    if "position" in want:
+        px, py = want["position"]
+        if abs(field.text.position.x - px) > 1 or abs(field.text.position.y - py) > 1:
+            differs.append("position")
+    if "angle" in want:
+        off = abs(attributes.angle - want["angle"] % 360) % 360
+        if min(off, 360 - off) > 0.01:
+            differs.append("angle")
+    if "alignment" in want:
+        horizontal, vertical = want["alignment"]
+        if int(attributes.horizontal_alignment) != horizontal or (
+            vertical is not None and int(attributes.vertical_alignment) != vertical
+        ):
+            differs.append("justify")
+    if "layer_id" in want and int(field.layer) != want["layer_id"]:
+        differs.append("layer")
+    if "hidden" in want and bool(field.visible) == want["hidden"]:
+        differs.append("hidden")
+    return differs
 
 
 def register(mcp: FastMCP) -> None:
@@ -417,9 +498,11 @@ def register(mcp: FastMCP) -> None:
                 given, the other arguments are not used. Nothing is changed if any
                 entry is wrong.
         """
-        entries = (
-            moves
-            if moves
+        if moves is not None and not moves:
+            return "Nothing was changed. moves is empty."
+        entries: list[Any] = (
+            list(moves)
+            if moves is not None
             else [
                 {
                     "reference": reference,
@@ -434,9 +517,6 @@ def register(mcp: FastMCP) -> None:
                 }
             ]
         )
-        known = {
-            "reference", "field", "x_mm", "y_mm", "angle", "relative", "layer", "hidden", "justify"
-        }  # fmt: skip
         footprints: dict[str, Any] = {}
         repeated: set[str] = set()
         for footprint in cast(Iterable[Any], get_board().get_footprints()):
@@ -446,19 +526,16 @@ def register(mcp: FastMCP) -> None:
             footprints[ref] = footprint
         problems: list[str] = []
         touched: dict[str, Any] = {}
-        changed: list[tuple[str, str]] = []
-        turned: set[tuple[str, str]] = set()
-        stale: list[str] = []
+        # (reference, field name) -> what was asked of it, to check against the read-back
+        asked: dict[tuple[str, str], dict[str, Any]] = {}
         for number, entry in enumerate(entries, start=1):
-            where = f"moves[{number}]" if moves else "the request"
-            if not isinstance(entry, dict) or set(entry) - known:
-                extra = ", ".join(sorted(set(entry) - known)) if isinstance(entry, dict) else ""
-                problems.append(
-                    f"{where}: unknown key(s) {extra}" if extra else f"{where}: not an object"
-                )
+            where = f"moves[{number}]" if moves is not None else "the request"
+            try:
+                want = _checked_move(entry)
+            except ValueError as exc:
+                problems.append(f"{where}: {exc}")
                 continue
-            ref = str(entry.get("reference") or "").strip()
-            name = str(entry.get("field") or "Reference").strip()
+            ref = want["reference"]
             if ref in repeated:
                 problems.append(f"{where}: more than one footprint is called '{ref}'")
                 continue
@@ -466,87 +543,119 @@ def register(mcp: FastMCP) -> None:
             if footprint is None:
                 problems.append(f"{where}: no footprint '{ref}'")
                 continue
-            target = next(
-                (
-                    candidate
-                    for candidate in _footprint_fields(footprint)
-                    if _field_name(candidate).casefold() == name.casefold()
-                ),
-                None,
-            )
-            if target is None:
-                names = ", ".join(_field_name(item) for item in _footprint_fields(footprint))
-                problems.append(f"{where}: {ref} has no field '{name}' (it has {names})")
+            candidates = _footprint_fields(footprint)
+            exact = [item for item in candidates if _field_name(item) == want["field"]]
+            loose = [
+                item
+                for item in candidates
+                if _field_name(item).casefold() == want["field"].casefold()
+            ]
+            matches = exact or loose
+            if len(matches) != 1:
+                names = ", ".join(_field_name(item) for item in candidates)
+                problems.append(
+                    f"{where}: {ref} has no field '{want['field']}' (it has {names})"
+                    if not matches
+                    else f"{where}: {ref} has {len(matches)} fields matching '{want['field']}'"
+                )
                 continue
-            x, y = entry.get("x_mm"), entry.get("y_mm")
-            if (x is None) != (y is None):
-                problems.append(f"{where}: give x_mm and y_mm together")
+            target = matches[0]
+            key = (ref, _field_name(target))
+            if key in asked:
+                problems.append(f"{where}: {ref} {key[1]} is named twice")
                 continue
             try:
-                if x is not None and y is not None:
-                    px, py = mm_to_nm(float(x)), mm_to_nm(float(y))
-                    if entry.get("relative"):
+                if "x_mm" in want:
+                    px, py = mm_to_nm(want["x_mm"]), mm_to_nm(want["y_mm"])
+                    if want["relative"]:
                         px, py = px + footprint.position.x, py + footprint.position.y
                     target.text.position = Vector2.from_xy(px, py)
+                    want["position"] = (px, py)
                 attributes = target.text.attributes
-                if entry.get("angle") is not None:
-                    attributes.angle = float(entry["angle"]) % 360
-                    turned.add((ref, _field_name(target)))
-                if entry.get("justify"):
-                    horizontal, vertical = _parse_justify(str(entry["justify"]))
+                if "angle" in want:
+                    attributes.angle = want["angle"] % 360
+                if "justify" in want:
+                    horizontal, vertical = _parse_justify(want["justify"])
                     attributes.horizontal_alignment = horizontal
                     if vertical is not None:
                         attributes.vertical_alignment = vertical
-                if entry.get("layer"):
-                    target.layer = resolve_layer(str(entry["layer"]))
+                    want["alignment"] = (horizontal, vertical)
+                if "layer" in want:
+                    target.layer = resolve_layer(want["layer"])
                     target.text.layer = target.layer
-                if entry.get("hidden") is not None:
-                    target.visible = not bool(entry["hidden"])
+                    want["layer_id"] = int(target.layer)
+                if "hidden" in want:
+                    target.visible = not want["hidden"]
             except (TypeError, ValueError) as exc:
                 problems.append(f"{where}: {exc}")
                 continue
             touched[ref] = footprint
-            changed.append((ref, _field_name(target)))
+            asked[key] = want
         if problems:
             return "Nothing was changed. " + "; ".join(problems) + "."
-        if not changed:
-            return "No fields were named."
-        with board_transaction() as board:
-            board.update_items(list(touched.values()))
-        # Read the fields back: KiCad may clamp or refuse a value.
-        after = {
-            str(footprint.reference_field.text.value): footprint
-            for footprint in cast(Iterable[Any], get_board().get_footprints())
-            if str(footprint.reference_field.text.value) in touched
-        }
-        lines = [f"Updated {len(changed)} field(s) on {len(touched)} footprint(s):"]
-        for ref, name in changed:
-            now = (
-                next(
-                    (
-                        candidate
-                        for candidate in _footprint_fields(after[ref])
-                        if _field_name(candidate) == name
-                    ),
-                    None,
-                )
-                if ref in after
-                else None
-            )
+        order = list(touched)
+        confirmed, refusals = update_items_confirmed(
+            [touched[ref] for ref in order], board_transaction
+        )
+        accepted = {ref for ref, ok in zip(order, confirmed, strict=True) if ok}
+        # Read the fields back by footprint id: KiCad may clamp or refuse a value.
+        ids = {str(touched[ref].id.value): ref for ref in order}
+        after: dict[str, Any] = {}
+        try:
+            for footprint in cast(Iterable[Any], get_board().get_footprints()):
+                ref = ids.get(str(footprint.id.value), "")
+                if ref:
+                    after[ref] = footprint
+        except Exception as exc:  # noqa: BLE001 - the update itself was already answered
+            lines = [
+                f"KiCad accepted the update of {len(accepted)} of {len(order)} footprint(s), "
+                f"but the board could not be read back ({exc}); the change may have landed."
+            ]
+            lines.append(_PERSISTENCE_HINT)
+            return "\n".join(lines)
+        done: list[str] = []
+        failed: list[str] = []
+        unverified: list[str] = []
+        for (ref, name), want in asked.items():
+            if ref not in accepted:
+                failed.append(f"- {ref} {name}: KiCad did not confirm the update")
+                continue
+            now = next(
+                (item for item in _footprint_fields(after[ref]) if _field_name(item) == name),
+                None,
+            ) if ref in after else None  # fmt: skip
             if now is None:
-                lines.append(f"- {ref} {name}: not found afterwards")
+                failed.append(f"- {ref} {name}: not found on the board afterwards")
                 continue
             boxes = _field_boxes(now)
-            lines.append(f"- {ref} {_describe_field(now, boxes)}")
-            if (ref, name) in turned and _angle_not_applied(*boxes):
-                stale.append(f"{ref} {name}")
-        if stale:
+            line = f"- {ref} {_describe_field(now, boxes)}"
+            differs = _differences(now, want)
+            if differs:
+                failed.append(f"{line} -- NOT as asked: {', '.join(differs)}")
+                continue
+            done.append(line)
+            if "angle" in want and _angle_not_applied(*boxes):
+                unverified.append(f"{ref} {name}")
+        lines = [
+            f"Updated {len(done)} of {len(asked)} field(s) on {len(accepted)} footprint(s):"
+            if failed
+            else f"Updated {len(done)} field(s) on {len(accepted)} footprint(s):"
+        ]
+        lines.extend(done)
+        if failed:
+            lines.append("Not updated:")
+            lines.extend(failed)
+        if refusals:
+            lines.append(f"KiCad said: {'; '.join(refusals)}.")
+        if unverified:
             lines.append(
-                "KiCad reports the new angle but still draws and saves the old one for: "
-                f"{', '.join(stale)}. This KiCad build lacks the footprint text angle fix; "
-                "the positions were applied."
+                "KiCad reports the new angle, but the box it draws does not match that angle "
+                f"for: {', '.join(unverified)}. The text may still be drawn and saved at its "
+                "old angle (KiCad builds without the footprint text angle fix do this); "
+                "check after pcb_save() and a reload."
             )
-        lines.append(_PERSISTENCE_HINT)
+        if done:
+            lines.append(_PERSISTENCE_HINT)
         return "\n".join(lines)
 
     @mcp.tool()
