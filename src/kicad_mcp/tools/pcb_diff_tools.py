@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
@@ -123,7 +125,9 @@ def _git(root: Path, *args: str, quiet_missing: bool = False) -> tuple[str, str]
     """
     try:
         done = subprocess.run(  # noqa: S603 - fixed program, list arguments, no shell
-            ["git", "--no-lazy-fetch", "-C", str(root), *args],  # noqa: S607 - git from PATH
+            # Fixed settings and messages, whatever the user's git config and language.
+            ["git", "--no-lazy-fetch", "-c", "core.warnAmbiguousRefs=true", "-C", str(root), *args],  # noqa: S607 - git from PATH
+            env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_S,
@@ -137,6 +141,14 @@ def _git(root: Path, *args: str, quiet_missing: bool = False) -> tuple[str, str]
             raise LookupError(args[-1])
         raise ValueError(message[-1] if message else f"git {args[0]} failed")
     return done.stdout, done.stderr
+
+
+def _ref_exists(root: Path, ref: str) -> bool:
+    try:
+        _git(root, "show-ref", "--verify", "--quiet", ref)
+    except ValueError:
+        return False
+    return True
 
 
 def revision_text(pcb_file: Path, revision: str) -> tuple[str, str]:
@@ -153,10 +165,15 @@ def revision_text(pcb_file: Path, revision: str) -> tuple[str, str]:
         )  # fmt: skip
     except LookupError:
         raise ValueError(f"the repository has no commit '{revision}'") from None
-    if "ambiguous" in warnings:
+    # Checked by name as well, so a git that does not warn cannot pick one silently.
+    base = re.split(r"[~^@:]", revision, maxsplit=1)[0]
+    both = not base.startswith("refs/") and all(
+        _ref_exists(root, f"refs/{kind}/{base}") for kind in ("heads", "tags")
+    )
+    if both or "ambiguous" in warnings:
         raise ValueError(
             f"'{revision}' names more than one thing (a branch and a tag?); "
-            f"use refs/heads/{revision} or refs/tags/{revision}"
+            f"use refs/heads/{base} or refs/tags/{base}"
         )
     commit = out.strip()
     try:

@@ -176,6 +176,12 @@ def test_a_name_that_is_both_a_branch_and_a_tag_is_refused(tmp_path: Path) -> No
     _git(tmp_path, "branch", "review")
     with pytest.raises(ValueError, match="refs/heads/review or refs/tags/review"):
         revision_text(board, "review")
+    _git(tmp_path, "config", "core.warnAmbiguousRefs", "false")  # this git no longer warns
+    for name in ("review", "review~0"):
+        with pytest.raises(ValueError, match="refs/heads/review or refs/tags/review"):
+            revision_text(board, name)
+    text_tag, _ = revision_text(board, "refs/tags/review")
+    assert text_tag.startswith("(kicad_pcb")
     text, _commit = revision_text(board, "refs/heads/review")
     assert text.startswith("(kicad_pcb")
 
