@@ -105,6 +105,10 @@ class _Board:
         (folder / "pcb.kicad_dru").write_text(_RULES, encoding="utf-8")
         self.on_save: Callable[[int], None] = lambda n: None
         self.fail_readback = False
+        self.fail_update = False
+        self.readback_empty = False
+        self.project = "{}"
+        self.copy_rules = True
 
     @property
     def document(self) -> Any:  # noqa: ANN401
@@ -120,18 +124,24 @@ class _Board:
         self.saves += 1
         self.on_save(self.saves)
         Path(path).write_text(_BOARD, encoding="utf-8")
-        Path(path).with_suffix(".kicad_pro").write_text("{}", encoding="utf-8")
-        Path(path).with_suffix(".kicad_dru").write_text(_RULES, encoding="utf-8")
+        Path(path).with_suffix(".kicad_pro").write_text(self.project, encoding="utf-8")
+        rules = self.folder / "pcb.kicad_dru"
+        if rules.is_file() and self.copy_rules:  # KiCad copies it next to the copy
+            Path(path).with_suffix(".kicad_dru").write_bytes(rules.read_bytes())
 
     def update_items(self, items: list[Via]) -> list[Via]:
         for item in items:
             self.vias[item.id.value] = _copy(item)
             self.updated.append(item.id.value)
+        if self.fail_update:
+            raise ConnectionError("IPC exchange failed: timeout")
         return items
 
     def get_items_by_id(self, ids: list[Any]) -> list[Via]:
         if self.fail_readback and self.updated:
             raise ConnectionError("IPC exchange failed: timeout")
+        if self.readback_empty and self.updated:
+            return []
         return [_copy(self.vias[i.value]) for i in ids if i.value in self.vias]
 
 
@@ -286,7 +296,7 @@ async def test_a_copy_without_the_custom_rules_is_not_checked(
 
     mcp, _board = server
     monkeypatch.setattr(pcb_via_tools, "_drc", _scripted_drc({}))
-    (tmp_path / "pcb.kicad_dru").write_text(_RULES + "(rule more)\n", encoding="utf-8")
+    _board.copy_rules = False  # the copy is made, the rules file is not copied
     text = await call_tool_text(mcp, "pcb_resize_vias", _ARGS)
     assert "lacks its custom rules (pcb.kicad_dru)" in text
 
@@ -303,6 +313,7 @@ async def test_bad_requests_are_refused_before_reading_the_board(
         ({"new_diameter_mm": 0.3, "new_drill_mm": 0.3, "nets": ["A"]}, "no copper ring"),
         ({"new_diameter_mm": 0.6, "new_drill_mm": 0.0000004, "nets": ["A"]}, "0.001 to 20"),
         ({**_ARGS, "match_drill_mm": float("nan")}, "match_drill_mm must be a number"),
+        ({**_ARGS, "match_drill_mm": 1e308}, "match_drill_mm must be from 0.001 to 20 mm"),
         ({**_ARGS, "nets": ["A"], "match_diameter_mm": float("inf")}, "must be a number"),
         ({**_ARGS, "fallback_diameter_mm": 0.5}, "give both"),
         ({**_ARGS, "fallback_diameter_mm": 0.6, "fallback_drill_mm": 0.3}, "is the new size"),
@@ -310,3 +321,58 @@ async def test_bad_requests_are_refused_before_reading_the_board(
         text = await call_tool_text(mcp, "pcb_resize_vias", {**args, "dry_run": False})
         assert answer in text, (args, text)
     assert board.saves == 0 and board.updated == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["rules", "new rules", "no rules", "project"])
+async def test_rules_or_settings_changed_during_the_check_stop_the_run(
+    server: tuple[Any, _Board], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
+) -> None:
+    from kicad_mcp.tools import pcb_via_tools
+    from tests.conftest import call_tool_text
+
+    mcp, board = server
+    monkeypatch.setattr(pcb_via_tools, "_drc", _scripted_drc({}))
+    rules = tmp_path / "pcb.kicad_dru"
+    if change == "new rules":
+        rules.unlink()
+
+    def edit(saves: int) -> None:
+        if saves != 2:  # the check before writing
+            return
+        if change == "rules":
+            rules.write_text(_RULES + "(rule wide (constraint clearance (min 1mm)))\n")
+        elif change == "new rules":
+            rules.write_text(_RULES)
+        elif change == "no rules":
+            rules.unlink()
+        else:
+            board.project = '{"board": {"design_settings": {"rules": {"min_clearance": 1}}}}'
+
+    board.on_save = edit
+    text = await call_tool_text(mcp, "pcb_resize_vias", {**_ARGS, "dry_run": False})
+    assert text.startswith(
+        "Nothing changed: the board, its project settings or its rules changed"
+    ), text
+    assert board.updated == []
+
+
+@pytest.mark.anyio
+async def test_a_via_not_read_back_is_unknown_and_a_lost_reply_with_good_readback_is_done(
+    server: tuple[Any, _Board], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.tools import pcb_via_tools
+    from tests.conftest import call_tool_text
+
+    mcp, board = server
+    monkeypatch.setattr(pcb_via_tools, "_drc", _scripted_drc({}))
+    board.readback_empty = True
+    text = await call_tool_text(mcp, "pcb_resize_vias", {**_ARGS, "uuids": ["a"], "dry_run": False})
+    assert "Not known whether changed (1):" in text and "another size" not in text
+
+    board.readback_empty, board.fail_update = False, True
+    board.updated.clear()
+    board.vias["b"] = _via("b", "B", 2)
+    text = await call_tool_text(mcp, "pcb_resize_vias", {**_ARGS, "uuids": ["b"], "dry_run": False})
+    assert "Resized 1 via(s), each read back (KiCad's answer to the update was lost" in text
+    assert "Stopped" not in text

@@ -83,22 +83,38 @@ def _rules_file(board: Any) -> Path | None:  # noqa: ANN401
     return Path(document.project.path) / name
 
 
-def _snapshot(board: Any, folder: Path) -> str:  # noqa: ANN401
-    """Save a copy of the open board with its project and rules; its board text."""
+def _snapshot(board: Any, folder: Path) -> tuple[str, tuple[Any, ...]]:  # noqa: ANN401
+    """Save a copy of the open board with its project and rules.
+
+    Returns the board text, and everything the check depends on: which document
+    it is, the board, the project settings and the custom rules (as copied, and
+    the source file). Two snapshots with the same second part were checked alike.
+    """
     folder.mkdir()
     copy = folder / "board.kicad_pcb"
+    document = board.document
     board.save_as(str(copy), overwrite=True, include_project=True)
-    if not copy.is_file() or not (folder / "board.kicad_pro").is_file():
+    project = folder / "board.kicad_pro"
+    if not copy.is_file() or not project.is_file():
         raise RuntimeError("KiCad did not save a copy of the board with its project")
     source = _rules_file(board)
-    if source is not None and source.is_file():
-        copied = folder / "board.kicad_dru"
-        if not copied.is_file() or copied.read_bytes() != source.read_bytes():
-            raise RuntimeError(
-                f"KiCad's copy of the board lacks its custom rules ({source.name}), so the "
-                "check could not use them"
-            )
-    return copy.read_text(encoding="utf-8")
+    source_rules = source.read_bytes() if source is not None and source.is_file() else None
+    copied = folder / "board.kicad_dru"
+    copied_rules = copied.read_bytes() if copied.is_file() else None
+    if source_rules is not None and copied_rules != source_rules:
+        raise RuntimeError(
+            f"KiCad's copy of the board lacks its custom rules ({source.name if source else ''}"
+            "), so the check could not use them"
+        )
+    text = copy.read_text(encoding="utf-8")
+    identity = (
+        document.SerializeToString(deterministic=True),
+        text,
+        project.read_bytes(),
+        copied_rules,
+        source_rules,
+    )
+    return text, identity
 
 
 def register(mcp: FastMCP) -> None:
@@ -154,10 +170,9 @@ def register(mcp: FastMCP) -> None:
                 return None
             if not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"{what} must be a number of mm")
-            out = round(float(value) * 1_000_000)
-            if not 1_000 <= out <= 20_000_000:
+            if not 0.001 <= float(value) <= 20:
                 raise ValueError(f"{what} must be from 0.001 to 20 mm")
-            return out
+            return round(float(value) * 1_000_000)  # whole nm, as KiCad stores sizes
 
         try:
             target = cast(Size, (nm(new_diameter_mm, "new_diameter_mm"),
@@ -224,7 +239,7 @@ def register(mcp: FastMCP) -> None:
         unsure: list[dict[str, Any]] = []
         after: dict[str, Any] = {}
         try:
-            original = _snapshot(board, work / "a")
+            original, checked = _snapshot(board, work / "a")
             copy = work / "a" / "board.kicad_pcb"
             before = _drc(copy, "before")
             size_of: dict[str, Size] = dict.fromkeys(chosen, target)
@@ -266,8 +281,13 @@ def register(mcp: FastMCP) -> None:
                 try:
                     with board_transaction() as live:
                         # The board must be as it was checked: same copy, same vias.
-                        if _snapshot(live, work / "b") != original:
-                            raise _DriftError("the board changed while it was being checked")
+                        # The board, its document, project settings and rules must be
+                        # exactly as checked.
+                        if _snapshot(live, work / "b")[1] != checked:
+                            raise _DriftError(
+                                "the board, its project settings or its rules changed while it "
+                                "was being checked"
+                            )
                         fresh: dict[str, Any] = {
                             item.id.value: item
                             for item in live.get_items_by_id([chosen[u].id for u in size_of])
@@ -286,10 +306,15 @@ def register(mcp: FastMCP) -> None:
                         except Exception as exc:  # noqa: BLE001 - outcome checked below
                             stopped = f"KiCad's answer to the update was lost ({exc})"
                         try:
-                            back = {
-                                item.id.value: item
-                                for item in live.get_items_by_id([chosen[u].id for u in size_of])
-                            }
+                            read: dict[str, Any] = {}
+                            repeated: set[str] = set()
+                            for item in live.get_items_by_id([chosen[u].id for u in size_of]):
+                                if item.id.value in read:
+                                    repeated.add(item.id.value)
+                                read[item.id.value] = item
+                            for uuid in repeated:  # two answers for one via: trust neither
+                                read.pop(uuid)
+                            back: dict[str, Any] | None = read
                         except Exception as exc:  # noqa: BLE001
                             stopped = (stopped + "; " if stopped else "") + (
                                 f"the vias could not be read back ({exc})"
@@ -303,14 +328,15 @@ def register(mcp: FastMCP) -> None:
                 for uuid, size in size_of.items():
                     label = f"{_where(chosen[uuid])} (to {_text(size)})"
                     item = back.get(uuid) if back is not None else None
-                    if back is None:
+                    if item is None:  # not read back (or read back twice)
                         unknown.append(label)
                     elif item is not None and _exact(item, size):
                         confirmed.append(uuid)
                     elif item is not None and _exact(item, original_size[uuid]):
                         unchanged.append(label)
                     else:
-                        divergent.append(label)
+                        size_now = _text(_size_nm(item))
+                        divergent.append(f"{label}: has {size_now}")
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -340,7 +366,7 @@ def register(mcp: FastMCP) -> None:
                     "changed findings that name none of the resized vias (below). Narrow the "
                     "set with uuids or nets."
                 )
-            elif stopped or unchanged or divergent or unknown:
+            elif unchanged or divergent or unknown:
                 lines.append(
                     f"Stopped: {stopped or 'KiCad did not apply every size'}. Resized and "
                     f"confirmed {len(confirmed)} of {len(size_of)}; the checked combination "
@@ -348,9 +374,10 @@ def register(mcp: FastMCP) -> None:
                     "again, then run pcb_refill_zones() and a DRC before saving."
                 )
             elif confirmed:
+                lost = f" ({stopped}, but every via read back as asked)" if stopped else ""
                 lines.append(
-                    f"Resized {len(confirmed)} via(s), each read back. Zones were not refilled "
-                    f"on the board: run pcb_refill_zones() and a DRC. {PERSISTENCE_HINT}"
+                    f"Resized {len(confirmed)} via(s), each read back{lost}. Zones were not "
+                    f"refilled on the board: run pcb_refill_zones() and a DRC. {PERSISTENCE_HINT}"
                 )
         lines += listed(f"Fit at {_text(target)}", [_where(chosen[u]) for u in fit])
         if fallback:
