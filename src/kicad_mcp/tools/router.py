@@ -103,6 +103,7 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
             "pcb_add_track",
             "pcb_add_tracks_bulk",
             "pcb_add_via",
+            "pcb_resize_vias",
             "pcb_add_zone",
             "pcb_add_copper_zone",
             "pcb_add_segment",
