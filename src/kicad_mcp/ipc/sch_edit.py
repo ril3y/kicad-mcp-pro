@@ -926,24 +926,29 @@ def route_schematic_list_no_connects(
     request = GetSchematicNetlist()
     request.document.CopyFrom(doc)
     netlist = client.send(request, SchematicNetlistResponse)
-    group_of: dict[str, tuple[str, int]] = {}  # marker id -> (net, other items)
+    here = [part.value for part in doc.sheet_path.path]
+    wanted = {marker.id.value for marker in markers}
+    # marker id -> (net, other items); several groups for one marker: unknown
+    group_of: dict[str, tuple[str, int] | None] = {}
     for net in netlist.nets:
         for contents in net.sheets:
-            ids = [item.value for item in contents.items]
-            for item_id in ids:
-                if item_id in group_of and group_of[item_id][1] >= len(ids) - 1:
-                    continue
-                group_of[item_id] = (net.name, len(ids) - 1)
+            if [part.value for part in contents.path.path] != here:
+                continue  # another instance of a repeated sheet, or another sheet
+            ids = {item.value for item in contents.items}
+            for marker_id in ids & wanted:
+                entry = (net.name, len(ids - {marker_id}))
+                group_of[marker_id] = None if marker_id in group_of else entry
 
     found = []
     for marker in markers:
         at = (marker.position.x_nm, marker.position.y_nm)
-        net, others = group_of.get(marker.id.value, ("", None))
+        group = group_of.get(marker.id.value)
+        net, others = group if group is not None else ("", None)
         found.append(
             {
                 "id": marker.id.value,
-                "x": at[0] / 1_000_000,
-                "y": at[1] / 1_000_000,
+                "x": _mm(at[0]),
+                "y": _mm(at[1]),
                 "pins": pins.get(at, []),
                 "net": net,
                 "others": others,
@@ -952,12 +957,31 @@ def route_schematic_list_no_connects(
     return found
 
 
-def route_schematic_delete_no_connects(
-    points: list[list[float]], *, kicad_factory: _KiCadFactory | None = None
-) -> dict[str, Any]:
-    """Delete the no-connect markers at the given points ([x, y] in mm) on the active sheet.
+def no_connect_point_nm(point: Any) -> tuple[int, int]:  # noqa: ANN401
+    """An [x, y] in mm as whole nm; raise ValueError for anything else."""
+    import math
 
-    Returns ``deleted`` (count), ``missing`` (points with no marker) and ``failed``.
+    if not isinstance(point, (list, tuple)) or len(point) != 2:
+        raise ValueError(f"a no-connect is [x, y] in mm, not {point!r}")
+    values = []
+    for value in point:
+        number = float(value)
+        if not math.isfinite(number) or abs(number) > 100_000:
+            raise ValueError(f"{point!r} is not a position on a sheet")
+        values.append(int(round(number * 1_000_000)))
+    return values[0], values[1]
+
+
+def route_schematic_delete_no_connects(
+    points: list[tuple[int, int]],
+    ids: list[str] | None = None,
+    *,
+    kicad_factory: _KiCadFactory | None = None,
+) -> dict[str, Any]:
+    """Delete no-connect markers on the active sheet by position (nm, exact) or by id.
+
+    Every marker at a given position is deleted. Returns ``deleted`` (count),
+    ``missing``, ``failed`` (refused, with the reason) and ``unconfirmed``.
     """
     from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
         DeleteItems,
@@ -975,18 +999,23 @@ def route_schematic_delete_no_connects(
         by_point.setdefault((marker.position.x_nm, marker.position.y_nm), []).append(
             marker.id.value
         )
+    known = {marker.id.value for marker in markers}
     queued: dict[str, str] = {}
     missing: list[str] = []
-    for point in points:
-        x, y = float(point[0]), float(point[1])
-        key = (int(round(x * 1_000_000)), int(round(y * 1_000_000)))
-        description = f"no-connect at ({x:g}, {y:g})"
-        if key not in by_point:
+    for x, y in points:
+        description = f"no-connect at ({_mm(x)}, {_mm(y)})"
+        if (x, y) not in by_point:
             missing.append(description)
-        for marker_id in by_point.get(key, []):
+        for marker_id in by_point.get((x, y), []):
             queued.setdefault(marker_id, description)
+    for marker_id in ids or []:
+        if marker_id in known:
+            queued.setdefault(marker_id, f"no-connect {marker_id}")
+        else:
+            missing.append(f"no-connect {marker_id}")
     deleted = 0
     failed: list[str] = []
+    unconfirmed: list[str] = []
     if queued:
         delete = DeleteItems()
         delete.header.document.CopyFrom(doc)
@@ -1003,10 +1032,16 @@ def route_schematic_delete_no_connects(
             if status == ItemDeletionStatus.IDS_OK:
                 deleted += 1
             elif status is None:
-                failed.append(f"{description}: not confirmed by KiCad")
+                unconfirmed.append(description)
             else:
                 failed.append(f"{description}: {ItemDeletionStatus.Name(status)}")
-    return {"deleted": deleted, "missing": missing, "failed": failed}
+    return {"deleted": deleted, "missing": missing, "failed": failed, "unconfirmed": unconfirmed}
+
+
+def _mm(nm: int) -> str:
+    """Whole nm as mm, exactly: 123456400 -> "123.4564"."""
+    text = f"{nm / 1_000_000:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
 
 
 _ATTRIBUTE_FIELDS = {
@@ -1085,7 +1120,15 @@ def route_schematic_set_symbol_attributes(
     seen_fields: set[str] = set()
     update = UpdateItems()
     update.header.document.CopyFrom(doc)
+    sent: list[Any] = []
+    result["unchanged"] = []
     for symbol in matches:
+
+        def state(item: Any) -> tuple[Any, ...]:  # noqa: ANN401
+            flags = tuple(getattr(item.attributes, name) for name in _ATTRIBUTE_FIELDS.values())
+            return flags, tuple(field.SerializeToString() for field in item.user_fields)
+
+        before = state(symbol)
         for key, value in attributes.items():
             setattr(symbol.attributes, _ATTRIBUTE_FIELDS[key], bool(value))
         if removing:
@@ -1093,21 +1136,33 @@ def route_schematic_set_symbol_attributes(
             seen_fields.update(f.name for f in symbol.user_fields if f.name in removing)
             del symbol.user_fields[:]
             symbol.user_fields.extend(kept)
+        if state(symbol) == before:
+            result["unchanged"].append(label(symbol))
+            continue
         # As in route_schematic_update_property: no definition, so KiCad keeps its own.
         symbol.ClearField("definition")
         packed = MasterAny()
         packed.Pack(symbol)
         update.items.append(packed)
+        sent.append(symbol)
     result["no_field"] = [name for name in removing if name not in seen_fields]
+    if not sent:
+        return result
 
     response = client.send(update, UpdateItemsResponse)
     result["request"] = ItemRequestStatus.Name(response.status)
     by_id: dict[str, Any] = {}
-    for item_result in response.updated_items:
-        echoed = sch_types.SchematicSymbolInstance()
-        if item_result.item.Unpack(echoed) and echoed.id.value:
-            by_id[echoed.id.value] = item_result.status
-    for symbol in matches:
+    duplicated: set[str] = set()
+    if response.status == ItemRequestStatus.IRS_OK:
+        for item_result in response.updated_items:
+            echoed = sch_types.SchematicSymbolInstance()
+            if item_result.item.Unpack(echoed) and echoed.id.value:
+                if echoed.id.value in by_id:
+                    duplicated.add(echoed.id.value)
+                by_id[echoed.id.value] = item_result.status
+    for item_id in duplicated:
+        by_id.pop(item_id, None)  # two answers for one unit: trust neither
+    for symbol in sent:
         status = by_id.get(symbol.id.value)
         if status is None:
             result["unconfirmed"].append(label(symbol))

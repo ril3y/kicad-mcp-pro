@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
@@ -499,6 +500,7 @@ def register(mcp: FastMCP) -> None:
         labels: list[dict[str, Any]] | None = None,
         global_labels: list[dict[str, Any]] | None = None,
         no_connects: list[list[float]] | None = None,
+        no_connect_ids: list[str] | None = None,
     ) -> str:
         """Delete wires, labels and no-connect markers on the active sheet, over IPC.
 
@@ -510,7 +512,10 @@ def register(mcp: FastMCP) -> None:
             wires: ``[x1, y1, x2, y2]`` each, in mm; either direction matches.
             labels: ``{"name", "x", "y"}`` each; local and hierarchical labels match.
             global_labels: ``{"name", "x", "y"}`` each; only global labels match.
-            no_connects: ``[x, y]`` each, in mm, as sch_get_no_connects lists them.
+            no_connects: ``[x, y]`` each, in mm, exactly as sch_get_no_connects lists
+                them; every marker at that point is deleted.
+            no_connect_ids: Marker ids from sch_get_no_connects, to delete one of
+                several markers at the same point.
         """
         from kicad_mcp.ipc.runtime_gate import (
             SCH_IPC_PERSISTENCE_HINT,
@@ -520,12 +525,25 @@ def register(mcp: FastMCP) -> None:
             route_schematic_delete_items,
             route_schematic_delete_no_connects,
         )
+        from kicad_mcp.ipc.sch_edit import no_connect_point_nm
 
-        for point in no_connects or []:
-            if len(point) != 2:
-                return f"Nothing deleted: a no-connect is [x, y], not {point}."
+        # Check everything before anything is deleted.
+        try:
+            points = [no_connect_point_nm(point) for point in no_connects or []]
+            for wire in wires or []:
+                if len(wire) != 4 or not all(math.isfinite(float(v)) for v in wire):
+                    raise ValueError(f"a wire is [x1, y1, x2, y2] in mm, not {wire!r}")
+            for label in [*(labels or []), *(global_labels or [])]:
+                if not {"name", "x", "y"} <= set(label) or not all(
+                    math.isfinite(float(label[k])) for k in ("x", "y")
+                ):
+                    raise ValueError(f"a label is {{'name', 'x', 'y'}}, not {label!r}")
+        except (TypeError, ValueError) as exc:
+            return f"Nothing deleted: {exc}."
+        ids = [str(i).strip() for i in no_connect_ids or [] if str(i).strip()]
         missing: list[str] = []
         failed: list[str] = []
+        unconfirmed: list[str] = []
         parts: list[str] = []
         try:
             if wires or labels or global_labels:
@@ -535,15 +553,24 @@ def register(mcp: FastMCP) -> None:
                     f"{done['global_labels']} global label(s)"
                 )
                 missing += done["missing"]
-                failed += done.get("failed", [])
-            if no_connects:
-                marks = route_schematic_delete_no_connects(no_connects)
+                for entry in done.get("failed", []):
+                    if entry.endswith("not confirmed by KiCad"):
+                        unconfirmed.append(entry)
+                    else:
+                        failed.append(entry)
+            if points or ids:
+                marks = route_schematic_delete_no_connects(points, ids)
                 parts.append(f"{marks['deleted']} no-connect marker(s)")
                 missing += marks["missing"]
                 failed += marks["failed"]
+                unconfirmed += marks["unconfirmed"]
         except (SchematicIPCRequiredError, SchematicTargetError) as exc:
-            done_text = f" (already deleted: {', '.join(parts)})" if parts else ""
-            return f"Nothing more deleted: {exc}{done_text}"
+            if not parts:
+                return f"Nothing deleted: {exc}"
+            return (
+                f"Deleted {' and '.join(parts)}; then stopped: {exc}. "
+                "The no-connect markers may or may not have been deleted; check the sheet."
+            )
         if not parts:
             return "Nothing to delete: give wires, labels, global_labels or no_connects."
         lines = [
@@ -553,16 +580,19 @@ def register(mcp: FastMCP) -> None:
         if missing:
             lines.append("Not found: " + "; ".join(missing))
         if failed:
-            lines.append("Not deleted: " + "; ".join(failed))
+            lines.append("Refused by KiCad: " + "; ".join(failed))
+        if unconfirmed:
+            lines.append("Not confirmed either way, check the sheet: " + "; ".join(unconfirmed))
         return "\n".join(lines)
 
     @mcp.tool()
     def sch_get_no_connects(only_misplaced: bool = False) -> str:
         """List the no-connect (X) markers on the active sheet, over IPC.
 
-        One line per marker: its position, the pin(s) it sits on and what else is
-        attached there, by KiCad's own connectivity. A marker belongs on exactly
-        one pin with nothing else attached; the others are flagged.
+        One line per marker: its exact position, the pin(s) it sits on, what else is
+        attached there on this sheet instance (KiCad's own connectivity) and its id.
+        A marker belongs on exactly one pin with nothing else attached; the others
+        are flagged.
 
         Args:
             only_misplaced: List only markers that sit on no pin, on more than one
@@ -594,12 +624,15 @@ def register(mcp: FastMCP) -> None:
                 )
             else:
                 problem = ""
+            unknown = " (KiCad gave no connectivity for it)" if pins and others is None else ""
             misplaced += bool(problem)
             if only_misplaced and not problem:
                 continue
             where = ", ".join(pins) if pins else "no pin"
             note = f" - MISPLACED: {problem}" if problem else ""
-            lines.append(f"- ({marker['x']:g}, {marker['y']:g}) on {where}{note}")
+            lines.append(
+                f"- ({marker['x']}, {marker['y']}) on {where}{note}{unknown} id={marker['id']}"
+            )
         head = f"No-connect markers on sheet {sheet}: {len(markers)}, misplaced: {misplaced}"
         return "\n".join([head, *lines])
 
@@ -654,11 +687,21 @@ def register(mcp: FastMCP) -> None:
         except (SchematicIPCRequiredError, SchematicTargetError, ValueError) as exc:
             return f"Nothing was changed: {exc}"
         if not (done["updated"] or done["refused"] or done["unconfirmed"]):
+            if done.get("unchanged"):
+                missing = (
+                    f" No field named: {', '.join(done['no_field'])}." if done["no_field"] else ""
+                )
+                return (
+                    f"Nothing was changed: {', '.join(done['unchanged'])} already "
+                    f"{'has' if len(done['unchanged']) == 1 else 'have'} those attributes.{missing}"
+                )
             return (
                 f"{reference} is not on sheet {sheet}, so nothing was changed. "
                 "Call sch_set_active_sheet() with the sheet it is on."
             )
         text = _ipc_outcome_text("Updated attributes of", done, sheet, SCH_IPC_PERSISTENCE_HINT)
+        if done.get("unchanged"):
+            text += f"\nAlready as asked: {', '.join(done['unchanged'])}"
         if done["no_field"]:
             text += f"\nNo field named: {', '.join(done['no_field'])}"
         return text

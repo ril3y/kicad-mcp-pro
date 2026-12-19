@@ -109,10 +109,12 @@ class _Sheet(_SymbolsClient):
             return reply
         if name == "GetSchematicNetlist":
             netlist = SchematicNetlistResponse()
-            for net_name, ids in self.nets:
+            for net_name, ids, *path in self.nets:
                 net = netlist.nets.add()
                 net.name = net_name
                 contents = net.sheets.add()
+                for part in path[0] if path else ["root-id"]:
+                    contents.path.path.add().value = part
                 for kiid in ids:
                     contents.items.add().value = kiid
             return netlist
@@ -159,12 +161,12 @@ async def test_markers_are_listed_with_their_pin_and_flagged(
     everything = await call_tool_text(server, "sch_get_no_connects", {})
     lines = everything.splitlines()
     assert lines[0] == "No-connect markers on sheet /: 3, misplaced: 2"
-    assert "- (104.14, 99.06) on U1 pin 2" in lines
+    assert "- (104.14, 99.06) on U1 pin 2 id=ok" in lines
     assert (
         "- (96.52, 99.06) on U1 pin 1 (IN) - MISPLACED: the pin is also connected "
-        "(2 other item(s), net SIG)" in lines
+        "(2 other item(s), net SIG) id=wired" in lines
     )
-    assert "- (5, 5) on no pin - MISPLACED: on no pin" in lines
+    assert "- (5, 5) on no pin - MISPLACED: on no pin id=stray" in lines
     only = await call_tool_text(server, "sch_get_no_connects", {"only_misplaced": True})
     assert "U1 pin 2" not in only and len(only.splitlines()) == 3
 
@@ -175,7 +177,105 @@ async def test_markers_are_listed_with_their_pin_and_flagged(
     assert "Not found: no-connect at (1, 1)" in done
     assert client.deleted == ["wired", "stray"]
     bad = await call_tool_text(server, "sch_delete_items", {"no_connects": [[1, 2, 3]]})
-    assert bad == "Nothing deleted: a no-connect is [x, y], not [1.0, 2.0, 3.0]."
+    assert bad == "Nothing deleted: a no-connect is [x, y] in mm, not [1.0, 2.0, 3.0]."
+
+
+def _patch_sheet(monkeypatch: pytest.MonkeyPatch, client: _Sheet) -> None:
+    from tests.unit.test_active_sheet import _document
+
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(
+        "kicad_mcp.ipc.sch_edit._open_schematic", lambda _factory: (client, _document())
+    )
+
+
+@pytest.mark.anyio
+async def test_a_listed_position_deletes_that_marker_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    # 123.4564 and 123.456 mm: six significant digits would show both as 123.456.
+    client = _Sheet([], [("a", 123_456_400, 99_060_000), ("b", 123_456_000, 99_060_000)], [])
+    _patch_sheet(monkeypatch, client)
+    server = build_server("full")
+    listing = await call_tool_text(server, "sch_get_no_connects", {})
+    assert "- (123.4564, 99.06) on no pin" in listing and "- (123.456, 99.06)" in listing
+    await call_tool_text(server, "sch_delete_items", {"no_connects": [[123.4564, 99.06]]})
+    assert client.deleted == ["a"]
+    await call_tool_text(server, "sch_delete_items", {"no_connect_ids": ["b"]})
+    assert client.deleted == ["a", "b"]
+
+
+@pytest.mark.anyio
+async def test_a_bad_point_stops_everything_before_any_deletion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runtime_gate, "route_schematic_delete_items", lambda *a: calls.append("wires") or {}
+    )
+    server = build_server("full")
+    for point in ([float("nan"), 1], [1e308, 1]):
+        answer = await call_tool_text(
+            server, "sch_delete_items", {"wires": [[0, 0, 1, 0]], "no_connects": [point]}
+        )
+        assert answer.startswith("Nothing deleted:") and "not a position on a sheet" in answer
+    assert calls == []
+
+
+def test_another_instance_of_the_sheet_does_not_lend_its_net(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    x, y = 100_330_000, 99_060_000
+    client = _Sheet(
+        [_pinned("u1", "U1")],
+        [("m", x + 3_810_000, y)],
+        [
+            ("unconnected-(U1-Pad2)", ["m", "pin2"], ["root-id"]),
+            ("OTHER", ["m", "pin2", "w9"], ["root-id", "copy-id"]),  # the same screen, elsewhere
+        ],
+    )
+    _patch_sheet(monkeypatch, client)
+    (marker,) = runtime_gate.route_schematic_list_no_connects()
+    assert (marker["net"], marker["others"]) == ("unconnected-(U1-Pad2)", 1)
+
+
+def test_an_attribute_request_that_changes_nothing_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _SymbolsClient([_symbol("r1", "R1")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    done = runtime_gate.route_schematic_set_symbol_attributes(
+        "R1", {"dnp": False}, ["absent"], kicad_factory=lambda: client
+    )
+    assert client.updated == []
+    assert done["unchanged"] == ["R1"] and done["no_field"] == ["absent"]
+    assert done["updated"] == []
+
+
+def test_an_ok_item_in_a_refused_request_is_not_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    class Refusing(_SymbolsClient):
+        def send(self, command: object, response_cls: type) -> object:
+            reply = super().send(command, response_cls)
+            if type(command).__name__ == "UpdateItems":
+                reply.status = ItemRequestStatus.IRS_DOCUMENT_NOT_FOUND  # type: ignore[attr-defined]
+            return reply
+
+    client = Refusing([_symbol("r1", "R1")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    done = runtime_gate.route_schematic_set_symbol_attributes(
+        "R1", {"dnp": True}, None, kicad_factory=lambda: client
+    )
+    assert done["updated"] == [] and done["unconfirmed"] == ["R1"]
 
 
 def test_attributes_are_set_and_a_user_field_removed(monkeypatch: pytest.MonkeyPatch) -> None:
