@@ -46,6 +46,7 @@ class Pad:
     y: float
     layers: frozenset[str]  # copper layer names the pad is on
     shapes: dict[str, Ring] = field(default_factory=dict)  # layer -> outline, where read
+    unsure: frozenset[str] = frozenset()  # layers in ``layers`` KiCad did not confirm
 
 
 @dataclass
@@ -361,7 +362,8 @@ def tracks_in_islands(
     island), the island's copper lies on both sides of it. One finding per track
     and island, with how far the run goes; a single sample is flagged as such,
     since opposite thermal spokes or a neck can give it. Left out when the track's
-    own net has a pad on that layer inside the island outline.
+    own net has a pad on that layer inside the island outline (a pad whose copper
+    there is unconfirmed does not count; the finding names it instead).
     """
     by_layer: dict[str, list[Island]] = {}
     for island in islands:
@@ -376,14 +378,22 @@ def tracks_in_islands(
             hits, longest, first = _through(track, island, spacing)
             if not hits or first is None:
                 continue
-            if any(
-                pad.net == track.net
+            own = [
+                pad
+                for pad in pads
+                if pad.net == track.net
                 and track.layer in pad.layers
                 and _in_box((pad.x, pad.y), island.box)
                 and inside((pad.x, pad.y), island.outline)
-                for pad in pads
-            ):
+            ]
+            if any(track.layer not in pad.unsure for pad in own):
                 continue
+            unsure = (
+                f"; pad {own[0].owner} of this net is there, but KiCad did not confirm it "
+                "has copper on this layer"
+                if own
+                else ""
+            )
             extent = (
                 f"for about {longest:.2f} mm"
                 if longest > 0
@@ -398,7 +408,7 @@ def tracks_in_islands(
                     first[1],
                     track.uuid,
                     f"zone {island.zone} (net {island.net or '(none)'}) has copper on both "
-                    f"sides {extent}",
+                    f"sides {extent}{unsure}",
                 )  # fmt: skip
             )
     return findings

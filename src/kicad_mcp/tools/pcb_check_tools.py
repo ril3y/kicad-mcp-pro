@@ -114,19 +114,25 @@ def register(mcp: FastMCP) -> None:
             found = copper_check.stacked_vias(vias, order)
             sections.append(("Stacked vias", found, via_notes.notes))
         pads: list[copper_check.Pad] = []
-        pad_notes = _Coverage()
+        presence_notes = _Coverage()  # which layers pads carry copper on
+        shape_notes = _Coverage()  # pad outlines
         if "vias_in_pads" in chosen or "tracks_in_islands" in chosen:
-            pads = _read_pads(board, order, "vias_in_pads" in chosen, pad_notes)
+            pads = _read_pads(board, order, "vias_in_pads" in chosen, presence_notes, shape_notes)
         if "vias_in_pads" in chosen:
             found = copper_check.vias_in_pads(vias, pads, order)
-            sections.append(("Vias in pads", found, via_notes.notes + pad_notes.notes))
+            notes = via_notes.notes + presence_notes.notes + shape_notes.notes
+            sections.append(("Vias in pads", found, notes))
         if "tracks_in_islands" in chosen:
             island_notes = _Coverage()
             islands = _read_islands(board, order, island_notes)
             tracks = _read_tracks(board)
             found = copper_check.tracks_in_islands(tracks, islands, pads)
             sections.append(
-                ("Inner tracks through other nets' pours (candidates)", found, island_notes.notes)
+                (
+                    "Inner tracks through other nets' pours (candidates)",
+                    found,
+                    island_notes.notes + presence_notes.notes,
+                )
             )
         lines: list[str] = []
         for title, findings, notes in sections:
@@ -244,7 +250,7 @@ def _read_vias(board: Any, order: list[str], notes: _Coverage) -> list[copper_ch
         )
     if assumed:
         notes.add(f"{assumed} via(s) gave no layer span and were taken as through vias")
-    if unknown and presence:
+    if unknown:
         notes.add(f"copper presence was unknown on {unknown} via layer(s); copper was assumed")
     return vias
 
@@ -281,6 +287,7 @@ def _read_pads(
     order: list[str],
     with_shapes: bool,
     notes: _Coverage,
+    shape_notes: _Coverage,
 ) -> list[copper_check.Pad]:
     """Every pad with its copper layers; with_shapes adds its outline on each layer."""
     raw: list[Any] = []
@@ -307,10 +314,20 @@ def _read_pads(
             "KiCad did not say which layers carry pad copper; "
             "through pads were taken as on every layer"
         )
+        for pad in pads:
+            pad.unsure = pad.layers
     else:
+        unknown = 0
         for pad in pads:
             known = presence.get(pad.uuid, {})
             pad.layers = frozenset(name for name in pad.layers if known.get(name, True))
+            pad.unsure = frozenset(name for name in pad.layers if name not in known)
+            unknown += len(pad.unsure)
+        if unknown:
+            notes.add(
+                f"KiCad did not say whether pads have copper on {unknown} pad layer(s); "
+                "copper was assumed there"
+            )
     if not with_shapes:
         return pads
     missing = 0
@@ -325,7 +342,7 @@ def _read_pads(
             else:
                 missing += 1
     if missing:
-        notes.add(f"{missing} pad outline(s) on some layer were not available")
+        shape_notes.add(f"{missing} pad outline(s) on some layer were not available")
     return pads
 
 

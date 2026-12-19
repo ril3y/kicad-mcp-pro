@@ -274,3 +274,46 @@ def test_a_run_after_a_miss_counts_from_its_first_hit() -> None:
     found = tracks_in_islands([_track("t1", "SIG", "In2.Cu", (-3, 5), (5.8, 5))], [_plane()], [])
     length = float(found[0].detail.split("about ")[1].split(" mm")[0])
     assert 5.0 < length < 6.3  # the slot is about 6 mm long; the first 3 mm are outside
+
+
+def test_a_pad_with_unconfirmed_copper_does_not_hide_a_candidate() -> None:
+    track = _track("t1", "SIG", "In2.Cu", (-1, 5), (5.8, 5))
+    pad = Pad("p", "SIG", "J1 pad 1", 5.0, 2.0, frozenset({"In2.Cu"}))
+    assert tracks_in_islands([track], [_plane()], [pad]) == []
+    pad.unsure = frozenset({"In2.Cu"})
+    found = tracks_in_islands([track], [_plane()], [pad])
+    assert len(found) == 1 and "J1 pad 1 of this net is there, but KiCad did not confirm" in (
+        found[0].detail
+    )
+
+
+class _UnknownClient:
+    """Answers every presence question with "unknown", as an older KiCad may."""
+
+    def send(self, command: Any, response_type: Any) -> Any:  # noqa: ANN401
+        from kipy.proto.board import board_commands_pb2 as c
+
+        response = response_type()
+        for item in command.items:
+            for layer in command.layers:
+                entry = response.entries.add()
+                entry.item.value, entry.layer, entry.presence = item.value, layer, c.PSP_UNKNOWN
+        return response
+
+
+@pytest.mark.anyio
+async def test_unknown_presence_is_disclosed(
+    sample_project: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kipy.proto.board import board_types_pb2 as b
+    from kipy.proto.common.types import DocumentSpecifier
+
+    from kicad_mcp.server import build_server
+    from kicad_mcp.tools import pcb_check_tools
+
+    board = _CopperBoard([_kipy_via("v", 0.0, b.BL_F_Cu, b.BL_B_Cu)], [])
+    board.document = DocumentSpecifier()  # type: ignore[attr-defined]
+    board.client = _UnknownClient()  # type: ignore[attr-defined]
+    monkeypatch.setattr(pcb_check_tools, "get_board", lambda: board)
+    answer = await call_tool_text(build_server("full"), "pcb_check_copper", {})
+    assert "copper presence was unknown on 4 via layer(s); copper was assumed" in answer
