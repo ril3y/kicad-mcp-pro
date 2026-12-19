@@ -714,7 +714,7 @@ def register(mcp: FastMCP, *, include_low_level_exports: bool = True) -> None:
             pan: Camera pan [x, y, z].
             pivot: Rotation centre [x, y, z] in cm from the board centre.
             width, height: Image size in pixels (16 to 8192).
-            quality: basic, high (ray traced, slower), user or job_settings.
+            quality: basic, high (ray traced, slower), user, or job_settings (KiCad 10+).
             background: default (transparent for PNG), transparent or opaque.
             floor: Add floor, shadows and post-processing.
         """
