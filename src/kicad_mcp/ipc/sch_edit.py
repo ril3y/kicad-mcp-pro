@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
     pass
@@ -540,6 +541,32 @@ def route_schematic_update_property(
     return result
 
 
+def _deletion_answers(response: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Item id -> KiCad's deletion status, for answers that can be trusted.
+
+    Nothing from a request KiCad did not accept as a whole; an id answered twice,
+    or answered "unknown", is left out (unconfirmed).
+    """
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    if response.status != ItemRequestStatus.IRS_OK:
+        return {}
+    answers: dict[str, Any] = {}
+    repeated: set[str] = set()
+    for result in response.deleted_items:
+        if result.id.value in answers:
+            repeated.add(result.id.value)
+        answers[result.id.value] = result.status
+    return {
+        item_id: status
+        for item_id, status in answers.items()
+        if item_id not in repeated and status != ItemDeletionStatus.IDS_UNKNOWN
+    }
+
+
 def route_schematic_delete_items(
     wires: list[list[float]] | None = None,
     labels: list[dict[str, Any]] | None = None,
@@ -578,7 +605,6 @@ def route_schematic_delete_items(
     )
     from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import (
         DocumentType,
-        ItemRequestStatus,
     )
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
         KOT_SCH_GLOBAL_LABEL,
@@ -670,11 +696,7 @@ def route_schematic_delete_items(
         for item_id in queued:
             delete.item_ids.add().value = item_id
         response = client.send(delete, DeleteItemsResponse)
-        confirmed = (
-            {result.id.value: result.status for result in response.deleted_items}
-            if response.status == ItemRequestStatus.IRS_OK
-            else {}
-        )
+        confirmed = _deletion_answers(response)
         for item_id, (kind, description) in queued.items():
             status = confirmed.get(item_id)
             if status == ItemDeletionStatus.IDS_OK:
@@ -988,7 +1010,6 @@ def route_schematic_delete_no_connects(
         DeleteItemsResponse,
         ItemDeletionStatus,
     )
-    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
     from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_NO_CONNECT
     from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
 
@@ -1022,11 +1043,7 @@ def route_schematic_delete_no_connects(
         for marker_id in queued:
             delete.item_ids.add().value = marker_id
         response = client.send(delete, DeleteItemsResponse)
-        confirmed = (
-            {result.id.value: result.status for result in response.deleted_items}
-            if response.status == ItemRequestStatus.IRS_OK
-            else {}
-        )
+        confirmed = _deletion_answers(response)
         for marker_id, description in queued.items():
             status = confirmed.get(marker_id)
             if status == ItemDeletionStatus.IDS_OK:
@@ -1156,7 +1173,11 @@ def route_schematic_set_symbol_attributes(
     if response.status == ItemRequestStatus.IRS_OK:
         for item_result in response.updated_items:
             echoed = sch_types.SchematicSymbolInstance()
-            if item_result.item.Unpack(echoed) and echoed.id.value:
+            try:
+                unpacked = item_result.item.Unpack(echoed)
+            except DecodeError:
+                continue  # a damaged answer confirms nothing
+            if unpacked and echoed.id.value:
                 if echoed.id.value in by_id:
                     duplicated.add(echoed.id.value)
                 by_id[echoed.id.value] = item_result.status
@@ -1168,6 +1189,8 @@ def route_schematic_set_symbol_attributes(
             result["unconfirmed"].append(label(symbol))
         elif status.code == ItemStatusCode.ISC_OK:
             result["updated"].append(label(symbol))
+        elif status.code == ItemStatusCode.ISC_UNKNOWN:
+            result["unconfirmed"].append(label(symbol))
         else:
             reason = status.error_message or ItemStatusCode.Name(status.code)
             result["refused"].append(f"{label(symbol)}: {reason}")

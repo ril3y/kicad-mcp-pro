@@ -328,3 +328,76 @@ async def test_set_symbol_attributes_tool(monkeypatch: pytest.MonkeyPatch) -> No
     assert seen == [("R72", {"dnp": True, "exclude_from_bom": True}, ["dnp"])]
     nothing = await call_tool_text(server, "sch_set_symbol_attributes", {"reference": "R72"})
     assert nothing == "Nothing to change: give an attribute or remove_fields."
+
+
+@pytest.mark.anyio
+async def test_a_lost_answer_keeps_what_was_confirmed_and_says_what_is_unsure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    def wires_ok(*_args: Any) -> dict[str, Any]:  # noqa: ANN401
+        return {"wires": 1, "labels": 0, "global_labels": 0, "missing": ["label 'X' at (1, 1)"],
+                "failed": []}  # fmt: skip
+
+    def timeout(*_args: Any) -> dict[str, Any]:  # noqa: ANN401
+        raise ConnectionError("IPC exchange failed: timeout")
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_delete_items", wires_ok)
+    monkeypatch.setattr(runtime_gate, "route_schematic_delete_no_connects", timeout)
+    server = build_server("full")
+    text = await call_tool_text(
+        server, "sch_delete_items", {"wires": [[0, 0, 1, 0]], "no_connects": [[5, 5]]}
+    )
+    assert text.startswith("Deleted 1 wire(s), 0 label(s), 0 global label(s) on sheet /.")
+    assert "may or may not have been deleted" in text and "no-connect markers" in text
+    assert "Not found: label 'X' at (1, 1)" in text
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_delete_items", timeout)
+    first = await call_tool_text(
+        server, "sch_delete_items", {"wires": [[0, 0, 1, 0]], "no_connects": [[5, 5]]}
+    )
+    assert first.startswith("Nothing was confirmed deleted on sheet /.")
+    assert "wires and labels may or may not have been deleted" in first
+    huge = await call_tool_text(server, "sch_delete_items", {"wires": [[0, 0, 1e308, 0]]})
+    assert huge.startswith("Nothing deleted:") and "not a position on a sheet" in huge
+
+
+def test_a_damaged_or_repeated_answer_confirms_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    class Damaged(_SymbolsClient):
+        def send(self, command: object, response_cls: type) -> object:
+            reply = super().send(command, response_cls)
+            if type(command).__name__ == "UpdateItems":
+                reply.updated_items[0].item.value = b"\xff"  # type: ignore[attr-defined]
+            return reply
+
+    client = Damaged([_symbol("r1", "R1")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    done = runtime_gate.route_schematic_set_symbol_attributes(
+        "R1", {"dnp": True}, None, kicad_factory=lambda: client
+    )
+    assert done["updated"] == [] and done["unconfirmed"] == ["R1"]
+
+    class Twice(_Sheet):
+        def send(self, command: object, response_cls: type) -> object:
+            if type(command).__name__ != "DeleteItems":
+                return super().send(command, response_cls)
+            reply = DeleteItemsResponse()
+            reply.status = ItemRequestStatus.IRS_OK
+            for status in (ItemDeletionStatus.IDS_IMMUTABLE, ItemDeletionStatus.IDS_OK):
+                answer = reply.deleted_items.add()
+                answer.id.value = "m"
+                answer.status = status
+            return reply
+
+    sheet = Twice([], [("m", 1_000_000, 2_000_000)], [])
+    _patch_sheet(monkeypatch, sheet)
+    marks = runtime_gate.route_schematic_delete_no_connects([(1_000_000, 2_000_000)])
+    assert marks["deleted"] == 0 and marks["unconfirmed"] == ["no-connect at (1, 2)"]

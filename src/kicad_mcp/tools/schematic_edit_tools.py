@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
@@ -527,27 +526,52 @@ def register(mcp: FastMCP) -> None:
         )
         from kicad_mcp.ipc.sch_edit import no_connect_point_nm
 
-        # Check everything before anything is deleted.
+        # Check everything before anything is deleted: the same range and scale for
+        # every position, so nothing can fail once a deletion has been sent.
         try:
             points = [no_connect_point_nm(point) for point in no_connects or []]
             for wire in wires or []:
-                if len(wire) != 4 or not all(math.isfinite(float(v)) for v in wire):
+                if not isinstance(wire, (list, tuple)) or len(wire) != 4:
                     raise ValueError(f"a wire is [x1, y1, x2, y2] in mm, not {wire!r}")
+                no_connect_point_nm(wire[:2])
+                no_connect_point_nm(wire[2:])
             for label in [*(labels or []), *(global_labels or [])]:
-                if not {"name", "x", "y"} <= set(label) or not all(
-                    math.isfinite(float(label[k])) for k in ("x", "y")
-                ):
+                if not isinstance(label, dict) or not {"name", "x", "y"} <= set(label):
                     raise ValueError(f"a label is {{'name', 'x', 'y'}}, not {label!r}")
+                no_connect_point_nm([label["x"], label["y"]])
         except (TypeError, ValueError) as exc:
             return f"Nothing deleted: {exc}."
         ids = [str(i).strip() for i in no_connect_ids or [] if str(i).strip()]
+        if not (wires or labels or global_labels or points or ids):
+            return "Nothing to delete: give wires, labels, global_labels or no_connects."
         missing: list[str] = []
         failed: list[str] = []
         unconfirmed: list[str] = []
         parts: list[str] = []
-        try:
-            if wires or labels or global_labels:
-                done = route_schematic_delete_items(wires, labels, global_labels)
+        stopped = ""
+
+        def run(what: str, call: Any) -> dict[str, Any] | None:  # noqa: ANN401
+            """One deletion step; on failure, say what may have changed and stop."""
+            nonlocal stopped
+            try:
+                answer: dict[str, Any] = call()
+                return answer
+            except (SchematicIPCRequiredError, SchematicTargetError) as exc:
+                stopped = f"Stopped before deleting the {what}: {exc}"
+            except Exception as exc:  # noqa: BLE001 - lost connection, bad reply
+                stopped = (
+                    f"Stopped: KiCad did not answer the request to delete the {what} ({exc}). "
+                    f"The {what} may or may not have been deleted; look at the sheet "
+                    "(sch_get_no_connects, sch_get_wires, sch_get_labels) before trying again."
+                )
+            return None
+
+        if wires or labels or global_labels:
+            done = run(
+                "wires and labels",
+                lambda: route_schematic_delete_items(wires, labels, global_labels),
+            )
+            if done is not None:
                 parts.append(
                     f"{done['wires']} wire(s), {done['labels']} label(s), "
                     f"{done['global_labels']} global label(s)"
@@ -558,25 +582,25 @@ def register(mcp: FastMCP) -> None:
                         unconfirmed.append(entry)
                     else:
                         failed.append(entry)
-            if points or ids:
-                marks = route_schematic_delete_no_connects(points, ids)
+        if (points or ids) and not stopped:
+            marks = run(
+                "no-connect markers", lambda: route_schematic_delete_no_connects(points, ids)
+            )
+            if marks is not None:
                 parts.append(f"{marks['deleted']} no-connect marker(s)")
                 missing += marks["missing"]
                 failed += marks["failed"]
                 unconfirmed += marks["unconfirmed"]
-        except (SchematicIPCRequiredError, SchematicTargetError) as exc:
-            if not parts:
-                return f"Nothing deleted: {exc}"
-            return (
-                f"Deleted {' and '.join(parts)}; then stopped: {exc}. "
-                "The no-connect markers may or may not have been deleted; check the sheet."
+        sheet = get_active_sheet() or "/"
+        lines = []
+        if parts:
+            lines.append(
+                f"Deleted {' and '.join(parts)} on sheet {sheet}. {SCH_IPC_PERSISTENCE_HINT}"
             )
-        if not parts:
-            return "Nothing to delete: give wires, labels, global_labels or no_connects."
-        lines = [
-            f"Deleted {' and '.join(parts)} on sheet {get_active_sheet() or '/'}. "
-            f"{SCH_IPC_PERSISTENCE_HINT}"
-        ]
+        else:
+            lines.append(f"Nothing was confirmed deleted on sheet {sheet}.")
+        if stopped:
+            lines.append(stopped)
         if missing:
             lines.append("Not found: " + "; ".join(missing))
         if failed:
