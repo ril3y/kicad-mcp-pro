@@ -192,6 +192,8 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
             "sch_save",
             "sch_delete_symbol",
             "sch_delete_items",
+            "sch_get_no_connects",
+            "sch_set_symbol_attributes",
             "sch_move_symbol",
             "sch_set_field_position",
             "sch_delete_wire",

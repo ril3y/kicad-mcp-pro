@@ -809,3 +809,311 @@ def route_schematic_clear_all(
     counts["_total"] = sum(counts.values())
     logger.info("schematic_ipc_clear_all_succeeded", **counts)
     return counts
+
+
+def _open_schematic(kicad_factory: _KiCadFactory | None) -> tuple[Any, Any]:  # noqa: ANN401
+    """(client, document) for the active sheet, or raise SchematicIPCRequiredError."""
+    ok, reason = sch_gate.check_ipc_gate(kicad_factory=kicad_factory)
+    if not ok:
+        raise SchematicIPCRequiredError(reason)
+    if kicad_factory is None:
+        from ._master_client import MasterKiCadClient
+
+        kicad_factory = MasterKiCadClient
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetOpenDocuments,
+        GetOpenDocumentsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import DocumentType
+
+    client = kicad_factory()
+    request = GetOpenDocuments()
+    request.type = DocumentType.DOCTYPE_SCHEMATIC
+    docs = list(client.send(request, GetOpenDocumentsResponse).documents)
+    if not docs:
+        raise SchematicIPCRequiredError("No schematic document is open in eeschema.")
+    return client, _target_document(client, docs)
+
+
+def _items(client: Any, doc: Any, kind: int, message_cls: Any) -> list[Any]:  # noqa: ANN401
+    """Every item of one type on the active sheet; raise SchematicTargetError if refused."""
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        GetItems,
+        GetItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+
+    from .sch_gate import SchematicTargetError
+
+    request = GetItems()
+    request.header.document.CopyFrom(doc)
+    request.types.append(kind)
+    response = client.send(request, GetItemsResponse)
+    if response.status != ItemRequestStatus.IRS_OK:
+        raise SchematicTargetError(
+            f"KiCad did not list the sheet's items ({ItemRequestStatus.Name(response.status)})."
+        )
+    found = []
+    for packed in response.items:
+        message = message_cls()
+        if packed.Unpack(message):
+            found.append(message)
+    return found
+
+
+def placed_pins(symbols: list[Any]) -> dict[tuple[int, int], list[str]]:  # noqa: ANN401
+    """Sheet position (nm) -> "R1 pin 2 (NAME)" for every pin of the given symbols.
+
+    Only the symbol's own unit and body style count; pins shared by all units
+    (unit 0) count for every unit.
+    """
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    from .sch_geometry import pin_on_sheet, symbol_matrix
+
+    degrees = {
+        sch_types.SchematicSymbolOrientation.SSO_0: 0,
+        sch_types.SchematicSymbolOrientation.SSO_90: 90,
+        sch_types.SchematicSymbolOrientation.SSO_180: 180,
+        sch_types.SchematicSymbolOrientation.SSO_270: 270,
+    }
+    out: dict[tuple[int, int], list[str]] = {}
+    for symbol in symbols:
+        angle = degrees.get(symbol.transform.orientation, 0)
+        matrix = symbol_matrix(angle, symbol.transform.mirror_x, symbol.transform.mirror_y)
+        at = (symbol.position.x_nm, symbol.position.y_nm)
+        unit = symbol.unit.unit or 1
+        style = symbol.body_style.style or 1
+        reference = symbol.reference_field.text.text or "?"
+        for child in symbol.definition.items:
+            if child.unit.unit not in (0, unit) or child.body_style.style not in (0, style):
+                continue
+            pin = sch_types.SchematicPin()
+            if not child.item.Unpack(pin):
+                continue
+            where = pin_on_sheet(matrix, at, (pin.position.x_nm, pin.position.y_nm))
+            name = f" ({pin.name})" if pin.name and pin.name not in ("~", pin.number) else ""
+            out.setdefault(where, []).append(f"{reference} pin {pin.number}{name}")
+    return out
+
+
+def route_schematic_list_no_connects(
+    *, kicad_factory: _KiCadFactory | None = None
+) -> list[dict[str, Any]]:
+    """The no-connect markers on the active sheet, what they sit on and what that touches.
+
+    Each entry: ``x``, ``y`` (mm), ``id``, ``pins`` (the pins at that point),
+    ``net`` and ``others`` (how many other items share its connection, from KiCad's
+    connectivity; None when KiCad has no connection for it, i.e. it is on nothing
+    connectable). A marker belongs on exactly one pin with nothing else attached.
+    """
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import (
+        KOT_SCH_NO_CONNECT,
+        KOT_SCH_SYMBOL,
+    )
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+    from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
+        GetSchematicNetlist,
+        SchematicNetlistResponse,
+    )
+
+    client, doc = _open_schematic(kicad_factory)
+    markers = _items(client, doc, KOT_SCH_NO_CONNECT, sch_types.NoConnectMarker)
+    if not markers:
+        return []
+    pins = placed_pins(_items(client, doc, KOT_SCH_SYMBOL, sch_types.SchematicSymbolInstance))
+
+    request = GetSchematicNetlist()
+    request.document.CopyFrom(doc)
+    netlist = client.send(request, SchematicNetlistResponse)
+    group_of: dict[str, tuple[str, int]] = {}  # marker id -> (net, other items)
+    for net in netlist.nets:
+        for contents in net.sheets:
+            ids = [item.value for item in contents.items]
+            for item_id in ids:
+                if item_id in group_of and group_of[item_id][1] >= len(ids) - 1:
+                    continue
+                group_of[item_id] = (net.name, len(ids) - 1)
+
+    found = []
+    for marker in markers:
+        at = (marker.position.x_nm, marker.position.y_nm)
+        net, others = group_of.get(marker.id.value, ("", None))
+        found.append(
+            {
+                "id": marker.id.value,
+                "x": at[0] / 1_000_000,
+                "y": at[1] / 1_000_000,
+                "pins": pins.get(at, []),
+                "net": net,
+                "others": others,
+            }
+        )
+    return found
+
+
+def route_schematic_delete_no_connects(
+    points: list[list[float]], *, kicad_factory: _KiCadFactory | None = None
+) -> dict[str, Any]:
+    """Delete the no-connect markers at the given points ([x, y] in mm) on the active sheet.
+
+    Returns ``deleted`` (count), ``missing`` (points with no marker) and ``failed``.
+    """
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        DeleteItems,
+        DeleteItemsResponse,
+        ItemDeletionStatus,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_NO_CONNECT
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    client, doc = _open_schematic(kicad_factory)
+    markers = _items(client, doc, KOT_SCH_NO_CONNECT, sch_types.NoConnectMarker)
+    by_point: dict[tuple[int, int], list[str]] = {}
+    for marker in markers:
+        by_point.setdefault((marker.position.x_nm, marker.position.y_nm), []).append(
+            marker.id.value
+        )
+    queued: dict[str, str] = {}
+    missing: list[str] = []
+    for point in points:
+        x, y = float(point[0]), float(point[1])
+        key = (int(round(x * 1_000_000)), int(round(y * 1_000_000)))
+        description = f"no-connect at ({x:g}, {y:g})"
+        if key not in by_point:
+            missing.append(description)
+        for marker_id in by_point.get(key, []):
+            queued.setdefault(marker_id, description)
+    deleted = 0
+    failed: list[str] = []
+    if queued:
+        delete = DeleteItems()
+        delete.header.document.CopyFrom(doc)
+        for marker_id in queued:
+            delete.item_ids.add().value = marker_id
+        response = client.send(delete, DeleteItemsResponse)
+        confirmed = (
+            {result.id.value: result.status for result in response.deleted_items}
+            if response.status == ItemRequestStatus.IRS_OK
+            else {}
+        )
+        for marker_id, description in queued.items():
+            status = confirmed.get(marker_id)
+            if status == ItemDeletionStatus.IDS_OK:
+                deleted += 1
+            elif status is None:
+                failed.append(f"{description}: not confirmed by KiCad")
+            else:
+                failed.append(f"{description}: {ItemDeletionStatus.Name(status)}")
+    return {"deleted": deleted, "missing": missing, "failed": failed}
+
+
+_ATTRIBUTE_FIELDS = {
+    "dnp": "do_not_populate",
+    "exclude_from_bom": "exclude_from_bill_of_materials",
+    "exclude_from_board": "exclude_from_board",
+    "exclude_from_sim": "exclude_from_simulation",
+    "exclude_from_pos_files": "exclude_from_position_files",
+}
+
+
+def route_schematic_set_symbol_attributes(
+    reference: str,
+    attributes: dict[str, bool],
+    remove_fields: list[str] | None = None,
+    *,
+    kicad_factory: _KiCadFactory | None = None,
+) -> dict[str, Any]:
+    """Set a placed symbol's attributes and remove user fields, on the active sheet.
+
+    ``attributes`` keys are those of ``_ATTRIBUTE_FIELDS``; the others are kept.
+    Every unit of the reference on the active sheet is changed. Returns
+    ``updated``, ``refused``, ``unconfirmed`` (unit labels), ``request`` and
+    ``no_field`` (fields to remove that no unit had); all of the first three empty
+    means the reference is not on the active sheet and nothing was sent.
+    """
+    from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+        ItemStatusCode,
+        UpdateItems,
+        UpdateItemsResponse,
+    )
+    from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+    from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_SYMBOL
+    from kicad_mcp._master_proto.mp.schematic import schematic_types_pb2 as sch_types
+
+    from ._master_client import MasterAny
+
+    reference = reference.strip()
+    if not reference or "?" in reference:
+        raise ValueError(
+            f"{reference or 'An empty reference'!r} is not annotated; annotate the "
+            "schematic first (sch_annotate)."
+        )
+    unknown = [key for key in attributes if key not in _ATTRIBUTE_FIELDS]
+    if unknown:
+        raise ValueError(f"Unknown attribute(s): {', '.join(unknown)}.")
+    removing = [name.strip() for name in remove_fields or [] if name.strip()]
+    mandatory = [name for name in removing if name.casefold() in _MANDATORY_FIELD_ATTRS]
+    if mandatory or any(name.casefold() == "reference" for name in removing):
+        raise ValueError(
+            "Only user fields can be removed; Reference, Value, Footprint, Datasheet and "
+            "Description always exist (set them to empty with sch_update_properties)."
+        )
+
+    client, doc = _open_schematic(kicad_factory)
+    matches = [
+        symbol
+        for symbol in _items(client, doc, KOT_SCH_SYMBOL, sch_types.SchematicSymbolInstance)
+        if symbol.reference_field.text.text == reference
+    ]
+    result: dict[str, Any] = {
+        "updated": [], "refused": [], "unconfirmed": [], "request": "", "no_field": [],
+    }  # fmt: skip
+    if not matches:
+        return result
+    units = [m.unit.unit or 1 for m in matches]
+    if len(set(units)) != len(units):
+        raise ValueError(
+            f"{reference} names {len(matches)} symbols with the same unit on sheet "
+            f"{get_active_sheet() or '/'}; fix the duplicate reference first."
+        )
+
+    def label(symbol: Any) -> str:  # noqa: ANN401
+        return reference if len(matches) == 1 else f"{reference} unit {symbol.unit.unit or 1}"
+
+    seen_fields: set[str] = set()
+    update = UpdateItems()
+    update.header.document.CopyFrom(doc)
+    for symbol in matches:
+        for key, value in attributes.items():
+            setattr(symbol.attributes, _ATTRIBUTE_FIELDS[key], bool(value))
+        if removing:
+            kept = [field for field in symbol.user_fields if field.name not in removing]
+            seen_fields.update(f.name for f in symbol.user_fields if f.name in removing)
+            del symbol.user_fields[:]
+            symbol.user_fields.extend(kept)
+        # As in route_schematic_update_property: no definition, so KiCad keeps its own.
+        symbol.ClearField("definition")
+        packed = MasterAny()
+        packed.Pack(symbol)
+        update.items.append(packed)
+    result["no_field"] = [name for name in removing if name not in seen_fields]
+
+    response = client.send(update, UpdateItemsResponse)
+    result["request"] = ItemRequestStatus.Name(response.status)
+    by_id: dict[str, Any] = {}
+    for item_result in response.updated_items:
+        echoed = sch_types.SchematicSymbolInstance()
+        if item_result.item.Unpack(echoed) and echoed.id.value:
+            by_id[echoed.id.value] = item_result.status
+    for symbol in matches:
+        status = by_id.get(symbol.id.value)
+        if status is None:
+            result["unconfirmed"].append(label(symbol))
+        elif status.code == ItemStatusCode.ISC_OK:
+            result["updated"].append(label(symbol))
+        else:
+            reason = status.error_message or ItemStatusCode.Name(status.code)
+            result["refused"].append(f"{label(symbol)}: {reason}")
+    return result

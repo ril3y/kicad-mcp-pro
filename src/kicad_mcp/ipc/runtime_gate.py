@@ -55,8 +55,11 @@ from .sch_edit import (
     route_schematic_clear_all,
     route_schematic_delete_by_reference,
     route_schematic_delete_items,
+    route_schematic_delete_no_connects,
+    route_schematic_list_no_connects,
     route_schematic_save,
     route_schematic_set_field_position,
+    route_schematic_set_symbol_attributes,
     route_schematic_update_property,
 )
 from .sch_gate import (
@@ -136,6 +139,9 @@ __all__ = (
     "route_schematic_create",
     "route_schematic_delete_by_reference",
     "route_schematic_delete_items",
+    "route_schematic_delete_no_connects",
+    "route_schematic_list_no_connects",
+    "route_schematic_set_symbol_attributes",
     "route_schematic_update_property",
     "route_schematic_place_symbol",
     "route_schematic_save",

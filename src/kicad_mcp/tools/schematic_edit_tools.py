@@ -498,8 +498,9 @@ def register(mcp: FastMCP) -> None:
         wires: list[list[float]] | None = None,
         labels: list[dict[str, Any]] | None = None,
         global_labels: list[dict[str, Any]] | None = None,
+        no_connects: list[list[float]] | None = None,
     ) -> str:
-        """Delete wires and labels on the active sheet, over IPC.
+        """Delete wires, labels and no-connect markers on the active sheet, over IPC.
 
         Each item is named by where it is, as it was given to sch_draw. Every matching
         label at a point is deleted, including copies stacked on each other. Only the
@@ -509,28 +510,158 @@ def register(mcp: FastMCP) -> None:
             wires: ``[x1, y1, x2, y2]`` each, in mm; either direction matches.
             labels: ``{"name", "x", "y"}`` each; local and hierarchical labels match.
             global_labels: ``{"name", "x", "y"}`` each; only global labels match.
+            no_connects: ``[x, y]`` each, in mm, as sch_get_no_connects lists them.
         """
         from kicad_mcp.ipc.runtime_gate import (
             SCH_IPC_PERSISTENCE_HINT,
             SchematicIPCRequiredError,
+            SchematicTargetError,
             get_active_sheet,
             route_schematic_delete_items,
+            route_schematic_delete_no_connects,
+        )
+
+        for point in no_connects or []:
+            if len(point) != 2:
+                return f"Nothing deleted: a no-connect is [x, y], not {point}."
+        missing: list[str] = []
+        failed: list[str] = []
+        parts: list[str] = []
+        try:
+            if wires or labels or global_labels:
+                done = route_schematic_delete_items(wires, labels, global_labels)
+                parts.append(
+                    f"{done['wires']} wire(s), {done['labels']} label(s), "
+                    f"{done['global_labels']} global label(s)"
+                )
+                missing += done["missing"]
+                failed += done.get("failed", [])
+            if no_connects:
+                marks = route_schematic_delete_no_connects(no_connects)
+                parts.append(f"{marks['deleted']} no-connect marker(s)")
+                missing += marks["missing"]
+                failed += marks["failed"]
+        except (SchematicIPCRequiredError, SchematicTargetError) as exc:
+            done_text = f" (already deleted: {', '.join(parts)})" if parts else ""
+            return f"Nothing more deleted: {exc}{done_text}"
+        if not parts:
+            return "Nothing to delete: give wires, labels, global_labels or no_connects."
+        lines = [
+            f"Deleted {' and '.join(parts)} on sheet {get_active_sheet() or '/'}. "
+            f"{SCH_IPC_PERSISTENCE_HINT}"
+        ]
+        if missing:
+            lines.append("Not found: " + "; ".join(missing))
+        if failed:
+            lines.append("Not deleted: " + "; ".join(failed))
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def sch_get_no_connects(only_misplaced: bool = False) -> str:
+        """List the no-connect (X) markers on the active sheet, over IPC.
+
+        One line per marker: its position, the pin(s) it sits on and what else is
+        attached there, by KiCad's own connectivity. A marker belongs on exactly
+        one pin with nothing else attached; the others are flagged.
+
+        Args:
+            only_misplaced: List only markers that sit on no pin, on more than one
+                pin, or on a pin that is also wired or labelled.
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SchematicIPCRequiredError,
+            SchematicTargetError,
+            get_active_sheet,
+            route_schematic_list_no_connects,
         )
 
         try:
-            done = route_schematic_delete_items(wires, labels, global_labels)
-        except SchematicIPCRequiredError as exc:
-            return f"Nothing deleted: {exc}"
-        lines = [
-            f"Deleted {done['wires']} wire(s), {done['labels']} label(s) and "
-            f"{done['global_labels']} global label(s) on sheet "
-            f"{get_active_sheet() or '/'}. {SCH_IPC_PERSISTENCE_HINT}"
-        ]
-        if done["missing"]:
-            lines.append("Not found: " + "; ".join(done["missing"]))
-        if done.get("failed"):
-            lines.append("Not deleted: " + "; ".join(done["failed"]))
-        return "\n".join(lines)
+            markers = route_schematic_list_no_connects()
+        except (SchematicIPCRequiredError, SchematicTargetError) as exc:
+            return f"Could not list no-connect markers: {exc}"
+        sheet = get_active_sheet() or "/"
+        lines: list[str] = []
+        misplaced = 0
+        for marker in markers:
+            pins, others = marker["pins"], marker["others"]
+            if not pins:
+                problem = "on no pin"
+            elif len(pins) > 1:
+                problem = "on more than one pin"
+            elif others is not None and others > 1:
+                problem = (
+                    f"the pin is also connected ({others - 1} other item(s), net {marker['net']})"
+                )
+            else:
+                problem = ""
+            misplaced += bool(problem)
+            if only_misplaced and not problem:
+                continue
+            where = ", ".join(pins) if pins else "no pin"
+            note = f" - MISPLACED: {problem}" if problem else ""
+            lines.append(f"- ({marker['x']:g}, {marker['y']:g}) on {where}{note}")
+        head = f"No-connect markers on sheet {sheet}: {len(markers)}, misplaced: {misplaced}"
+        return "\n".join([head, *lines])
+
+    @mcp.tool()
+    def sch_set_symbol_attributes(
+        reference: str,
+        dnp: bool | None = None,
+        in_bom: bool | None = None,
+        on_board: bool | None = None,
+        exclude_from_sim: bool | None = None,
+        in_pos_files: bool | None = None,
+        remove_fields: list[str] | None = None,
+    ) -> str:
+        """Set a placed symbol's attributes and remove user fields, over IPC.
+
+        Changes every unit of the reference on the active sheet; what is not given
+        is kept. Nothing is saved until sch_save().
+
+        Args:
+            reference: The symbol, e.g. "R72".
+            dnp: Do not populate.
+            in_bom: Include in the bill of materials.
+            on_board: Include on the board (and in the netlist to it).
+            exclude_from_sim: Leave out of simulation.
+            in_pos_files: Include in position (pick and place) files.
+            remove_fields: User fields to delete by exact name, e.g. ["dnp"]. The
+                built-in fields cannot be removed.
+        """
+        from kicad_mcp.ipc.runtime_gate import (
+            SCH_IPC_PERSISTENCE_HINT,
+            SchematicIPCRequiredError,
+            SchematicTargetError,
+            get_active_sheet,
+            route_schematic_set_symbol_attributes,
+        )
+
+        wanted: dict[str, bool] = {}
+        for key, value, invert in (
+            ("dnp", dnp, False),
+            ("exclude_from_bom", in_bom, True),
+            ("exclude_from_board", on_board, True),
+            ("exclude_from_sim", exclude_from_sim, False),
+            ("exclude_from_pos_files", in_pos_files, True),
+        ):
+            if value is not None:
+                wanted[key] = (not value) if invert else value
+        if not wanted and not remove_fields:
+            return "Nothing to change: give an attribute or remove_fields."
+        sheet = get_active_sheet() or "/"
+        try:
+            done = route_schematic_set_symbol_attributes(reference, wanted, remove_fields)
+        except (SchematicIPCRequiredError, SchematicTargetError, ValueError) as exc:
+            return f"Nothing was changed: {exc}"
+        if not (done["updated"] or done["refused"] or done["unconfirmed"]):
+            return (
+                f"{reference} is not on sheet {sheet}, so nothing was changed. "
+                "Call sch_set_active_sheet() with the sheet it is on."
+            )
+        text = _ipc_outcome_text("Updated attributes of", done, sheet, SCH_IPC_PERSISTENCE_HINT)
+        if done["no_field"]:
+            text += f"\nNo field named: {', '.join(done['no_field'])}"
+        return text
 
     @mcp.tool()
     def sch_delete_symbol(reference: str) -> str:

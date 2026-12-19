@@ -1,0 +1,230 @@
+"""No-connect markers (list, delete) and symbol attributes, over IPC with a fake KiCad."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from kicad_mcp.ipc import runtime_gate, sch_gate
+from kicad_mcp.ipc.sch_edit import placed_pins
+from kicad_mcp.ipc.sch_geometry import pin_on_sheet, symbol_matrix
+from tests.unit.test_active_sheet import _symbol, _SymbolsClient
+
+
+@pytest.mark.parametrize(
+    ("degrees", "mirror_x", "mirror_y", "expected"),
+    [
+        (0, False, False, (1, 0)),  # a pin 1 mm to the right stays right
+        (90, False, False, (0, -1)),  # counter-clockwise: right becomes up (Y down)
+        (180, False, False, (-1, 0)),
+        (270, False, False, (0, 1)),
+        (0, False, True, (-1, 0)),  # mirror about Y flips left-right
+        (0, True, False, (1, 0)),  # mirror about X leaves a pin on the X axis
+        (90, True, False, (0, 1)),  # rotate first, then mirror about X
+        (90, False, True, (0, -1)),
+    ],
+)
+def test_pins_land_where_kicad_puts_them(
+    degrees: int, mirror_x: bool, mirror_y: bool, expected: tuple[int, int]
+) -> None:
+    matrix = symbol_matrix(degrees, mirror_x, mirror_y)
+    assert pin_on_sheet(matrix, (10, 20), (1, 0)) == (10 + expected[0], 20 + expected[1])
+    # A pin below the origin, for the Y column of the matrix.
+    below = pin_on_sheet(matrix, (0, 0), (0, 1))
+    assert (
+        below
+        == {
+            (0, False, False): (0, 1),
+            (90, False, False): (1, 0),
+            (180, False, False): (0, -1),
+            (270, False, False): (-1, 0),
+            (0, False, True): (0, 1),
+            (0, True, False): (0, -1),
+            (90, True, False): (1, 0),
+            (90, False, True): (-1, 0),
+        }[(degrees, mirror_x, mirror_y)]
+    )
+
+
+def _pinned(kiid: str, reference: str, unit: int = 1) -> Any:  # noqa: ANN401
+    from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import SchematicPin
+
+    symbol = _symbol(kiid, reference, unit=unit)
+    for number, name, x, child_unit in (("1", "IN", -3_810_000, 1), ("2", "~", 3_810_000, 0)):
+        pin = SchematicPin()
+        pin.number, pin.name = number, name
+        pin.position.x_nm, pin.position.y_nm = x, 0
+        child = symbol.definition.items.add()
+        child.item.Pack(pin)
+        child.unit.unit = child_unit
+    other = SchematicPin()
+    other.number = "3"
+    child = symbol.definition.items.add()
+    child.item.Pack(other)
+    child.unit.unit = 2  # another unit's pin: not on this one
+    return symbol
+
+
+def test_placed_pins_name_each_pin_of_the_placed_unit() -> None:
+    pins = placed_pins([_pinned("u1", "U1")])
+    x, y = 100_330_000, 99_060_000
+    assert pins == {(x - 3_810_000, y): ["U1 pin 1 (IN)"], (x + 3_810_000, y): ["U1 pin 2"]}
+
+
+class _Sheet(_SymbolsClient):
+    """Adds no-connect markers, a netlist and deletion to the fake KiCad."""
+
+    def __init__(self, symbols: list[Any], markers: list[tuple[str, int, int]],
+                 nets: list[tuple[str, list[str]]]) -> None:  # fmt: skip
+        super().__init__(symbols)
+        self.markers, self.nets = markers, nets
+        self.deleted: list[str] = []
+
+    def send(self, command: object, response_cls: type) -> object:
+        from kicad_mcp._master_proto.mp.common.commands.editor_commands_pb2 import (
+            DeleteItemsResponse,
+            GetItemsResponse,
+            ItemDeletionStatus,
+        )
+        from kicad_mcp._master_proto.mp.common.types.base_types_pb2 import ItemRequestStatus
+        from kicad_mcp._master_proto.mp.common.types.enums_pb2 import KOT_SCH_NO_CONNECT
+        from kicad_mcp._master_proto.mp.schematic.schematic_commands_pb2 import (
+            SchematicNetlistResponse,
+        )
+        from kicad_mcp._master_proto.mp.schematic.schematic_types_pb2 import NoConnectMarker
+        from kicad_mcp.ipc._master_client import MasterAny
+
+        name = type(command).__name__
+        if name == "GetItems" and list(command.types) == [KOT_SCH_NO_CONNECT]:  # type: ignore[attr-defined]
+            reply = GetItemsResponse()
+            reply.status = ItemRequestStatus.IRS_OK
+            for kiid, x, y in self.markers:
+                marker = NoConnectMarker()
+                marker.id.value = kiid
+                marker.position.x_nm, marker.position.y_nm = x, y
+                packed = MasterAny()
+                packed.Pack(marker)
+                reply.items.append(packed)
+            return reply
+        if name == "GetSchematicNetlist":
+            netlist = SchematicNetlistResponse()
+            for net_name, ids in self.nets:
+                net = netlist.nets.add()
+                net.name = net_name
+                contents = net.sheets.add()
+                for kiid in ids:
+                    contents.items.add().value = kiid
+            return netlist
+        if name == "DeleteItems":
+            reply = DeleteItemsResponse()
+            reply.status = ItemRequestStatus.IRS_OK
+            for kiid in command.item_ids:  # type: ignore[attr-defined]
+                done = reply.deleted_items.add()
+                done.id.value = kiid.value
+                done.status = ItemDeletionStatus.IDS_OK
+                self.deleted.append(kiid.value)
+            return reply
+        return super().send(command, response_cls)
+
+
+def _golfcart_like() -> _Sheet:
+    x, y = 100_330_000, 99_060_000
+    return _Sheet(
+        [_pinned("u1", "U1")],
+        [
+            ("ok", x + 3_810_000, y),  # alone on pin 2
+            ("wired", x - 3_810_000, y),  # on pin 1, which is wired
+            ("stray", 5_000_000, 5_000_000),  # on nothing
+        ],
+        [("unconnected-(U1-Pad2)", ["ok", "pin2"]), ("SIG", ["wired", "pin1", "w1", "lbl"])],
+    )
+
+
+@pytest.mark.anyio
+async def test_markers_are_listed_with_their_pin_and_flagged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    client = _golfcart_like()
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+    from tests.unit.test_active_sheet import _document
+
+    monkeypatch.setattr(
+        "kicad_mcp.ipc.sch_edit._open_schematic", lambda _factory: (client, _document())
+    )
+    server = build_server("full")
+    everything = await call_tool_text(server, "sch_get_no_connects", {})
+    lines = everything.splitlines()
+    assert lines[0] == "No-connect markers on sheet /: 3, misplaced: 2"
+    assert "- (104.14, 99.06) on U1 pin 2" in lines
+    assert (
+        "- (96.52, 99.06) on U1 pin 1 (IN) - MISPLACED: the pin is also connected "
+        "(2 other item(s), net SIG)" in lines
+    )
+    assert "- (5, 5) on no pin - MISPLACED: on no pin" in lines
+    only = await call_tool_text(server, "sch_get_no_connects", {"only_misplaced": True})
+    assert "U1 pin 2" not in only and len(only.splitlines()) == 3
+
+    done = await call_tool_text(
+        server, "sch_delete_items", {"no_connects": [[96.52, 99.06], [5, 5], [1, 1]]}
+    )
+    assert done.startswith("Deleted 2 no-connect marker(s) on sheet /.")
+    assert "Not found: no-connect at (1, 1)" in done
+    assert client.deleted == ["wired", "stray"]
+    bad = await call_tool_text(server, "sch_delete_items", {"no_connects": [[1, 2, 3]]})
+    assert bad == "Nothing deleted: a no-connect is [x, y], not [1.0, 2.0, 3.0]."
+
+
+def test_attributes_are_set_and_a_user_field_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    symbol = _symbol("r72", "R72")
+    stray = symbol.user_fields.add()
+    stray.name, stray.text.text = "dnp", "yes"
+    client = _SymbolsClient([symbol, _symbol("r73", "R73")])
+    monkeypatch.setattr(sch_gate, "check_ipc_gate", lambda **kwargs: (True, "ok"))
+
+    done = runtime_gate.route_schematic_set_symbol_attributes(
+        "R72",
+        {"dnp": True, "exclude_from_bom": True},
+        ["dnp", "nope"],
+        kicad_factory=lambda: client,
+    )
+    assert done["updated"] == ["R72"] and done["no_field"] == ["nope"]
+    (sent,) = client.updated
+    assert sent.attributes.do_not_populate and sent.attributes.exclude_from_bill_of_materials
+    assert not sent.attributes.exclude_from_board  # not asked: kept as it was
+    assert [f.name for f in sent.user_fields] == ["LCSC Part"]  # "dnp" gone, the rest kept
+    assert sent.value_field.text.text == "10k"
+    assert not sent.HasField("definition")
+
+    with pytest.raises(ValueError, match="Only user fields"):
+        runtime_gate.route_schematic_set_symbol_attributes(
+            "R72", {}, ["Value"], kicad_factory=lambda: client
+        )
+
+
+@pytest.mark.anyio
+async def test_set_symbol_attributes_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kicad_mcp.server import build_server
+    from tests.conftest import call_tool_text
+
+    seen: list[tuple[str, dict[str, bool], Any]] = []
+
+    def route(reference: str, wanted: dict[str, bool], remove: Any) -> dict[str, Any]:  # noqa: ANN401
+        seen.append((reference, wanted, remove))
+        return {"updated": [reference], "refused": [], "unconfirmed": [], "request": "IRS_OK",
+                "no_field": []}  # fmt: skip
+
+    monkeypatch.setattr(runtime_gate, "route_schematic_set_symbol_attributes", route)
+    server = build_server("full")
+    text = await call_tool_text(
+        server,
+        "sch_set_symbol_attributes",
+        {"reference": "R72", "dnp": True, "in_bom": False, "remove_fields": ["dnp"]},
+    )
+    assert text.startswith("Updated attributes of R72 on sheet /")
+    assert seen == [("R72", {"dnp": True, "exclude_from_bom": True}, ["dnp"])]
+    nothing = await call_tool_text(server, "sch_set_symbol_attributes", {"reference": "R72"})
+    assert nothing == "Nothing to change: give an attribute or remove_fields."
