@@ -206,7 +206,7 @@ jobs:
           set -euo pipefail
           version="$(grep '^version' pyproject.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')"
           smoke_root="$(mktemp -d)"
-          # shellcheck disable=SC2317
+          # shellcheck disable=SC2317,SC2329  # run by the EXIT trap
           cleanup() {
             rm -rf "${smoke_root}"
           }

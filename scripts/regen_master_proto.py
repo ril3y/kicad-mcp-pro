@@ -66,7 +66,16 @@ def _bootstrap_protoc_venv() -> pathlib.Path:
             sys.exit("uv is required to bootstrap the protoc venv")
         subprocess.run([uv, "venv", "--no-config", "--python", "3.12", str(venv_dir)], check=True)
         subprocess.run(
-            [uv, "pip", "install", "--no-config", "--python", str(python), "grpcio-tools", "protobuf>=5.27,<6"],
+            [
+                uv,
+                "pip",
+                "install",
+                "--no-config",
+                "--python",
+                str(python),
+                "grpcio-tools",
+                "protobuf>=5.27,<6",
+            ],
             check=True,
         )
     return python
