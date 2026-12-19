@@ -158,6 +158,21 @@ def revision_text(pcb_file: Path, revision: str) -> tuple[str, str]:
     folder = pcb_file.resolve().parent
     top, _ = _git(folder, "rev-parse", "--show-toplevel")
     root = Path(top.removesuffix("\n"))
+    # A name that is both a branch and a tag is refused by checking both refs, before
+    # resolving, so a git that does not warn cannot pick one silently. The name ends
+    # at the first revision operator (~ ^ : @{); "@" alone is allowed inside a name.
+    match = re.match(r"(.*?)(?=[~^:]|@\{|$)", revision)
+    base = match.group(1) if match else revision
+    suffix = revision[len(base) :]
+    if (
+        base
+        and not base.startswith("refs/")
+        and all(_ref_exists(root, f"refs/{kind}/{base}") for kind in ("heads", "tags"))
+    ):
+        raise ValueError(
+            f"'{base}' is both a branch and a tag; "
+            f"use refs/heads/{base}{suffix} or refs/tags/{base}{suffix}"
+        )
     try:
         out, warnings = _git(
             root, "rev-parse", "--verify", "--end-of-options",
@@ -165,15 +180,10 @@ def revision_text(pcb_file: Path, revision: str) -> tuple[str, str]:
         )  # fmt: skip
     except LookupError:
         raise ValueError(f"the repository has no commit '{revision}'") from None
-    # Checked by name as well, so a git that does not warn cannot pick one silently.
-    base = re.split(r"[~^@:]", revision, maxsplit=1)[0]
-    both = not base.startswith("refs/") and all(
-        _ref_exists(root, f"refs/{kind}/{base}") for kind in ("heads", "tags")
-    )
-    if both or "ambiguous" in warnings:
+    if "ambiguous" in warnings:
         raise ValueError(
-            f"'{revision}' names more than one thing (a branch and a tag?); "
-            f"use refs/heads/{base} or refs/tags/{base}"
+            f"'{revision}' names more than one thing; give the full ref name, "
+            "such as refs/heads/<branch> or refs/tags/<tag>"
         )
     commit = out.strip()
     try:

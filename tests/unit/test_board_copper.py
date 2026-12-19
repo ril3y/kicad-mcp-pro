@@ -166,24 +166,36 @@ def test_a_repeated_uuid_and_a_non_board_are_found() -> None:
 def test_a_name_that_is_both_a_branch_and_a_tag_is_refused(tmp_path: Path) -> None:
     from kicad_mcp.tools.pcb_diff_tools import revision_text
 
+    # Versions 0..3, each with its own content. Tag "review" is 1, branch "review"
+    # is 2 and branch "review@home" (a literal @ is allowed in a name) is 3.
     board = tmp_path / "b.kicad_pcb"
-    board.write_text(_board(), encoding="utf-8")
     _git(tmp_path, "init", "-q")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "commit", "-qm", "one")
-    _git(tmp_path, "tag", "review")
-    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "two")
-    _git(tmp_path, "branch", "review")
-    with pytest.raises(ValueError, match="refs/heads/review or refs/tags/review"):
-        revision_text(board, "review")
-    _git(tmp_path, "config", "core.warnAmbiguousRefs", "false")  # this git no longer warns
-    for name in ("review", "review~0"):
-        with pytest.raises(ValueError, match="refs/heads/review or refs/tags/review"):
-            revision_text(board, name)
-    text_tag, _ = revision_text(board, "refs/tags/review")
-    assert text_tag.startswith("(kicad_pcb")
-    text, _commit = revision_text(board, "refs/heads/review")
-    assert text.startswith("(kicad_pcb")
+    for version in range(4):
+        board.write_text(_board(f"(version_mark {version})"), encoding="utf-8")
+        _git(tmp_path, "add", ".")
+        _git(tmp_path, "commit", "-qm", f"v{version}")
+        if version == 1:
+            _git(tmp_path, "tag", "review")
+        if version == 2:
+            _git(tmp_path, "branch", "review")
+    _git(tmp_path, "branch", "review@home")
+
+    def version(name: str) -> int:
+        text, _ = revision_text(board, name)
+        return int(text.split("(version_mark ")[1].split(")")[0])
+
+    for warn in ("true", "false"):  # whether or not this git warns
+        _git(tmp_path, "config", "core.warnAmbiguousRefs", warn)
+        for name, suffix in (("review", ""), ("review~0", "~0"), ("review~1", "~1")):
+            with pytest.raises(ValueError) as refused:
+                revision_text(board, name)
+            assert f"refs/heads/review{suffix} or refs/tags/review{suffix}" in str(refused.value)
+        assert version("review@home") == 3
+    # The suggested names give the boards they say.
+    assert version("refs/heads/review") == 2 and version("refs/tags/review") == 1
+    assert version("refs/heads/review~1") == 1 and version("refs/tags/review~1") == 0
+    with pytest.raises(ValueError, match="both a branch and a tag"):
+        revision_text(board, "review~5")  # refused by name, not "no such commit"
 
 
 def test_open_board_via_reads_like_the_file() -> None:
