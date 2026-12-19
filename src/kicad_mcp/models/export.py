@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SetProjectInput(BaseModel):
@@ -48,3 +49,19 @@ class ExportRenderInput(BaseModel):
     output_file: str = Field(default="render.png", min_length=1, max_length=240)
     side: Literal["top", "bottom", "front", "back", "left", "right"] = "top"
     zoom: float = Field(default=1.0, gt=0.05, le=20.0)
+    rotate: tuple[float, float, float] | None = None
+    perspective: bool = False
+    pan: tuple[float, float, float] | None = None
+    pivot: tuple[float, float, float] | None = None
+    width: int = Field(default=1600, ge=16, le=8192)
+    height: int = Field(default=900, ge=16, le=8192)
+    quality: Literal["basic", "high", "user", "job_settings"] = "basic"
+    background: Literal["default", "transparent", "opaque"] = "default"
+    floor: bool = False
+
+    @field_validator("rotate", "pan", "pivot")
+    @classmethod
+    def _finite(cls, value: tuple[float, float, float] | None) -> tuple[float, float, float] | None:
+        if value is not None and not all(math.isfinite(v) for v in value):
+            raise ValueError("values must be finite numbers")
+        return value

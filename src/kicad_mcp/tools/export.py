@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP, Image
+from pydantic import ValidationError
 
 from ..config import get_config
 from ..discovery import get_cli_capabilities
@@ -636,8 +637,16 @@ def register(mcp: FastMCP, *, include_low_level_exports: bool = True) -> None:
         output_file: str = "render.png",
         side: str = "top",
         zoom: float = 1.0,
+        **view: object,
     ) -> str:
-        payload = ExportRenderInput(output_file=output_file, side=side, zoom=zoom)
+        try:
+            payload = ExportRenderInput(output_file=output_file, side=side, zoom=zoom, **view)
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"{'.'.join(str(p) for p in error['loc'])}: {error['msg']}"
+                for error in exc.errors()
+            )
+            return f"Invalid render options: {problems}"
         pcb_file = _get_pcb_file()
         caps = get_cli_capabilities(get_config().kicad_cli)
         if not caps.supports_render:
@@ -647,31 +656,31 @@ def register(mcp: FastMCP, *, include_low_level_exports: bool = True) -> None:
             out_file = _resolve_output_file("3d", payload.output_file, default_name="render.png")
         except ValueError as exc:
             return f"Invalid output path: {exc}"
+
+        def triple(values: tuple[float, float, float]) -> str:
+            return ",".join(f"{v:g}" for v in values)
+
+        options = [
+            "--side", payload.side, "--zoom", f"{payload.zoom:g}",
+            "--width", str(payload.width), "--height", str(payload.height),
+            "--quality", payload.quality,
+        ]  # fmt: skip
+        if payload.rotate is not None:
+            options += ["--rotate", triple(payload.rotate)]
+        if payload.pan is not None:
+            options += ["--pan", triple(payload.pan)]
+        if payload.pivot is not None:
+            options += ["--pivot", triple(payload.pivot)]
+        if payload.perspective:
+            options.append("--perspective")
+        if payload.floor:
+            options.append("--floor")
+        if payload.background != "default":
+            options += ["--background", payload.background]
         code, _, stderr = _run_cli_variants(
             [
-                [
-                    "pcb",
-                    "render",
-                    "--side",
-                    payload.side,
-                    "--zoom",
-                    str(payload.zoom),
-                    "--output",
-                    str(out_file),
-                    str(pcb_file),
-                ],
-                [
-                    "pcb",
-                    "render",
-                    "--input",
-                    str(pcb_file),
-                    "--side",
-                    payload.side,
-                    "--zoom",
-                    str(payload.zoom),
-                    "--output",
-                    str(out_file),
-                ],
+                ["pcb", "render", *options, "--output", str(out_file), str(pcb_file)],
+                ["pcb", "render", "--input", str(pcb_file), *options, "--output", str(out_file)],
             ]
         )
         if code != 0:
@@ -683,9 +692,38 @@ def register(mcp: FastMCP, *, include_low_level_exports: bool = True) -> None:
         output_file: str = "render.png",
         side: str = "top",
         zoom: float = 1.0,
+        rotate: list[float] | None = None,
+        perspective: bool = False,
+        pan: list[float] | None = None,
+        pivot: list[float] | None = None,
+        width: int = 1600,
+        height: int = 900,
+        quality: str = "basic",
+        background: str = "default",
+        floor: bool = False,
     ) -> str:
-        """Render the board to a PNG image."""
-        return _with_low_level_export_notice(_export_3d_render(output_file, side, zoom))
+        """Render the board to a PNG (or JPEG, by the file name) with kicad-cli.
+
+        Args:
+            output_file: Image name inside the project's 3d output folder.
+            side: Start view: top, bottom, left, right, front or back.
+            zoom: Camera zoom, 1 fits the board.
+            rotate: Board rotation [x, y, z] in degrees after ``side``, e.g. [-45, 0, 45]
+                for an isometric view, [-75, 0, 0] for a low view along an edge.
+            perspective: Perspective instead of orthographic projection.
+            pan: Camera pan [x, y, z].
+            pivot: Rotation centre [x, y, z] in cm from the board centre.
+            width, height: Image size in pixels (16 to 8192).
+            quality: basic, high (ray traced, slower), user or job_settings.
+            background: default (transparent for PNG), transparent or opaque.
+            floor: Add floor, shadows and post-processing.
+        """
+        view: dict[str, Any] = {
+            "rotate": rotate, "perspective": perspective, "pan": pan, "pivot": pivot,
+            "width": width, "height": height, "quality": quality,
+            "background": background, "floor": floor,
+        }  # fmt: skip
+        return _with_low_level_export_notice(_export_3d_render(output_file, side, zoom, **view))
 
     def _export_pick_and_place(format: str = "csv", variant_name: str | None = None) -> str:
         pcb_file = _get_pcb_file()
