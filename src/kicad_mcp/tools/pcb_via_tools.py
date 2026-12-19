@@ -1,4 +1,4 @@
-"""pcb_resize_vias: grow (or shrink) vias in place where KiCad's DRC says they fit."""
+"""pcb_resize_vias: change via sizes in place where KiCad's DRC says they fit."""
 
 from __future__ import annotations
 
@@ -14,16 +14,44 @@ from mcp.server.fastmcp import FastMCP
 
 from ..connection import PERSISTENCE_HINT, board_transaction, get_board
 from ..utils.units import nm_to_mm
-from ..utils.via_resize import blame, describe, new_findings, set_via_sizes
+from ..utils.via_resize import blame, check_report, describe, new_findings, set_via_sizes
 
-_TOLERANCE_MM = 0.0005  # sizes in the file have at most 6 decimals; a match within this
+_TOLERANCE_NM = 500  # a size filter matches within 0.0005 mm
 _MAX_ROUNDS = 8
 
+Size = tuple[int, int]  # (diameter, drill) in nm
 
-def _size_mm(via: Any) -> tuple[float, float]:  # noqa: ANN401 - kipy Via
+
+class _DriftError(RuntimeError):
+    """The board changed while it was being checked."""
+
+
+def _size_nm(via: Any) -> Size:  # noqa: ANN401 - kipy Via
     stack = via.padstack.proto
     diameter = int(stack.copper_layers[0].size.x_nm) if stack.copper_layers else 0
-    return nm_to_mm(diameter), nm_to_mm(int(stack.drill.diameter.x_nm))
+    return diameter, int(stack.drill.diameter.x_nm)
+
+
+def _exact(via: Any, size: Size) -> bool:  # noqa: ANN401
+    """Every copper layer and the drill are exactly ``size``, on both axes."""
+    stack = via.padstack.proto
+    layers_ok = bool(stack.copper_layers) and all(
+        (int(layer.size.x_nm), int(layer.size.y_nm)) == (size[0], size[0])
+        for layer in stack.copper_layers
+    )
+    drill = (int(stack.drill.diameter.x_nm), int(stack.drill.diameter.y_nm))
+    return layers_ok and drill == (size[1], size[1])
+
+
+def _set_size(via: Any, size: Size) -> None:  # noqa: ANN401
+    stack = via.padstack.proto
+    for layer in stack.copper_layers:
+        layer.size.x_nm = layer.size.y_nm = size[0]
+    stack.drill.diameter.x_nm = stack.drill.diameter.y_nm = size[1]
+
+
+def _text(size: Size) -> str:
+    return f"{nm_to_mm(size[0]):g}/{nm_to_mm(size[1]):g} mm"
 
 
 def _where(via: Any) -> str:  # noqa: ANN401
@@ -31,14 +59,6 @@ def _where(via: Any) -> str:  # noqa: ANN401
     return (
         f"{net} at ({nm_to_mm(via.position.x):.4g}, {nm_to_mm(via.position.y):.4g}) {via.id.value}"
     )
-
-
-def _set_size(via: Any, diameter_mm: float, drill_mm: float) -> None:  # noqa: ANN401
-    stack = via.padstack.proto
-    diameter = round(diameter_mm * 1_000_000)
-    for layer in stack.copper_layers:
-        layer.size.x_nm = layer.size.y_nm = diameter
-    stack.drill.diameter.x_nm = stack.drill.diameter.y_nm = round(drill_mm * 1_000_000)
 
 
 def _drc(board_file: Path, name: str) -> dict[str, Any]:
@@ -51,7 +71,34 @@ def _drc(board_file: Path, name: str) -> dict[str, Any]:
     )  # fmt: skip
     if report is None:
         raise RuntimeError(error or "KiCad wrote no DRC report")
-    return cast(dict[str, Any], report)
+    return check_report(cast(dict[str, Any], report))
+
+
+def _rules_file(board: Any) -> Path | None:  # noqa: ANN401
+    """The open board's custom rules file (.kicad_dru), as KiCad finds it."""
+    document = board.document
+    if not document.board_filename or not document.project.path:
+        return None
+    name = Path(document.board_filename).with_suffix(".kicad_dru").name
+    return Path(document.project.path) / name
+
+
+def _snapshot(board: Any, folder: Path) -> str:  # noqa: ANN401
+    """Save a copy of the open board with its project and rules; its board text."""
+    folder.mkdir()
+    copy = folder / "board.kicad_pcb"
+    board.save_as(str(copy), overwrite=True, include_project=True)
+    if not copy.is_file() or not (folder / "board.kicad_pro").is_file():
+        raise RuntimeError("KiCad did not save a copy of the board with its project")
+    source = _rules_file(board)
+    if source is not None and source.is_file():
+        copied = folder / "board.kicad_dru"
+        if not copied.is_file() or copied.read_bytes() != source.read_bytes():
+            raise RuntimeError(
+                f"KiCad's copy of the board lacks its custom rules ({source.name}), so the "
+                "check could not use them"
+            )
+    return copy.read_text(encoding="utf-8")
 
 
 def register(mcp: FastMCP) -> None:
@@ -73,18 +120,20 @@ def register(mcp: FastMCP) -> None:
         """Change the size of vias in place where KiCad's design rules allow it.
 
         Each matching via keeps its UUID, position, net and layers, so tracks stay
-        attached. Whether a via fits at the new size is decided by KiCad's own DRC,
-        with the board's rules (net classes and custom rules) and zones refilled: a
-        copy of the open board is checked with and without the new sizes, and a via
-        is blocked if any new finding involves it (clearance to tracks, pads, other
-        vias and zones, hole-to-hole, annular ring, connections). Vias that block
-        each other are both reported blocked. With a fallback size, blocked vias are
-        tried at it next. Vias with per-layer sizes and locked vias are left alone.
+        attached. Whether a via fits at the new size is decided by KiCad's own DRC
+        with the board's rules (net classes and custom rules) on a copy of the open
+        board, with zones refilled, so pours of other nets recede around a grown via
+        rather than block it. A via is blocked when, at the new size, a DRC finding
+        names it that was not there before, or one that was there changed (a smaller
+        gap, another rule). With a fallback size, blocked vias are tried at it next.
+        When two resized vias block each other, the later one in board order gives
+        way. Vias with per-layer sizes and locked vias are left alone.
 
         dry_run=True (the default) changes nothing and lists each via as fitting
         (at which size) or blocked (by what). dry_run=False checks the same way,
-        then resizes only the fitting vias. Zones on the board itself are not
-        refilled: run pcb_refill_zones() afterwards, then pcb_save().
+        makes sure the board did not change during the check, then resizes only the
+        fitting vias and reads each back. Zones on the board are not refilled: run
+        pcb_refill_zones() and a DRC afterwards, then pcb_save().
 
         Args:
             new_diameter_mm: Via pad diameter to set.
@@ -98,33 +147,58 @@ def register(mcp: FastMCP) -> None:
             dry_run: Report only (default). False resizes the fitting vias.
             max_listed: Most vias listed per group.
         """
-        sizes = [new_diameter_mm, new_drill_mm]
-        fallback: tuple[float, float] | None = None
-        if (fallback_diameter_mm is None) != (fallback_drill_mm is None):
-            return "Give both fallback_diameter_mm and fallback_drill_mm, or neither."
-        if fallback_diameter_mm is not None and fallback_drill_mm is not None:
-            fallback = (float(fallback_diameter_mm), float(fallback_drill_mm))
-            sizes += list(fallback)
-        if not all(math.isfinite(v) and 0 < v <= 20 for v in sizes):
-            return "Via sizes must be above 0 and at most 20 mm."
-        target = (float(new_diameter_mm), float(new_drill_mm))
-        for diameter, drill in filter(None, (target, fallback)):
-            if drill >= diameter:
-                return f"A drill of {drill:g} mm does not fit a {diameter:g} mm via."
-        if match_drill_mm is None and match_diameter_mm is None and not nets and not uuids:
+
+        # Everything is checked before the board is read.
+        def nm(value: float | None, what: str) -> int | None:
+            if value is None:
+                return None
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{what} must be a number of mm")
+            out = round(float(value) * 1_000_000)
+            if not 1_000 <= out <= 20_000_000:
+                raise ValueError(f"{what} must be from 0.001 to 20 mm")
+            return out
+
+        try:
+            target = cast(Size, (nm(new_diameter_mm, "new_diameter_mm"),
+                                 nm(new_drill_mm, "new_drill_mm")))  # fmt: skip
+            if (fallback_diameter_mm is None) != (fallback_drill_mm is None):
+                raise ValueError("give both fallback_diameter_mm and fallback_drill_mm, or neither")
+            fallback = (
+                cast(
+                    Size,
+                    (
+                        nm(fallback_diameter_mm, "fallback_diameter_mm"),
+                        nm(fallback_drill_mm, "fallback_drill_mm"),
+                    ),
+                )  # fmt: skip
+                if fallback_diameter_mm is not None
+                else None
+            )
+            match_drill = nm(match_drill_mm, "match_drill_mm")
+            match_diameter = nm(match_diameter_mm, "match_diameter_mm")
+        except ValueError as exc:
+            return f"Nothing changed: {exc}."
+        for size in filter(None, (target, fallback)):
+            if size[1] >= size[0]:
+                return f"Nothing changed: a {_text(size)} via has no copper ring."
+        if fallback == target:
+            return "Nothing changed: the fallback size is the new size."
+        if match_drill is None and match_diameter is None and not nets and not uuids:
             return "Say which vias: match_drill_mm, match_diameter_mm, nets or uuids."
 
         board = get_board()
         wanted_nets = {n.strip() for n in nets} if nets else None
         wanted_ids = {u.strip() for u in uuids} if uuids else None
         chosen: dict[str, Any] = {}
+        original_size: dict[str, Size] = {}
         skipped: list[str] = []
         already = 0
         for via in cast(Iterable[Any], board.get_vias()):
-            diameter, drill = _size_mm(via)
-            if match_drill_mm is not None and abs(drill - match_drill_mm) > _TOLERANCE_MM:
+            diameter, drill = _size_nm(via)
+            if match_drill is not None and abs(drill - match_drill) > _TOLERANCE_NM:
                 continue
-            if match_diameter_mm is not None and abs(diameter - match_diameter_mm) > _TOLERANCE_MM:
+            if match_diameter is not None and abs(diameter - match_diameter) > _TOLERANCE_NM:
                 continue
             if wanted_nets is not None and via.net.name not in wanted_nets:
                 continue
@@ -134,141 +208,170 @@ def register(mcp: FastMCP) -> None:
                 skipped.append(f"{_where(via)}: sizes per layer")
             elif via.locked:
                 skipped.append(f"{_where(via)}: locked")
-            elif (
-                abs(diameter - target[0]) <= _TOLERANCE_MM
-                and abs(drill - target[1]) <= _TOLERANCE_MM
-            ):
+            elif _exact(via, target):
                 already += 1
             else:
                 chosen[via.id.value] = via
+                original_size[via.id.value] = (diameter, drill)
         if not chosen:
             note = f" ({already} already at that size)" if already else ""
             extra = ("\nNot changed: " + "; ".join(skipped)) if skipped else ""
             return f"No via to resize{note}.{extra}"
+        order = list(chosen)  # board order: the later via gives way
 
         work = Path(tempfile.mkdtemp(prefix="kicad-mcp-vias-"))
+        reasons: dict[str, list[str]] = {}
+        unsure: list[dict[str, Any]] = []
+        after: dict[str, Any] = {}
         try:
-            copy = work / "board.kicad_pcb"
-            board.save_as(str(copy), overwrite=True, include_project=True)
-            original = copy.read_text(encoding="utf-8")
+            original = _snapshot(board, work / "a")
+            copy = work / "a" / "board.kicad_pcb"
             before = _drc(copy, "before")
-            runs = 0
-
-            def settle(
-                fixed: dict[str, tuple[float, float]], trying: dict[str, tuple[float, float]]
-            ) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
-                """Shrink or drop vias of ``trying`` until no new finding names one.
-
-                ``fixed`` vias are known to fit together and are never blamed: a
-                finding between a fixed and a trying via counts against the latter.
-                """
-                nonlocal runs
-                reasons: dict[str, list[str]] = {}
-                unsure: list[dict[str, Any]] = []
-                for _round in range(_MAX_ROUNDS):
-                    text, written = set_via_sizes(original, {**fixed, **trying})
-                    for uuid in set(trying) - written:  # not a plain via in the file
-                        reasons[uuid] = ["the saved board has it with sizes per layer"]
-                        del trying[uuid]
-                    copy.write_text(text, encoding="utf-8")
-                    runs += 1
-                    found = new_findings(before, _drc(copy, f"run{runs}"))
-                    hits = blame(found, set(trying))
-                    unsure = [e for e in found if not blame([e], set(trying) | set(fixed))]
-                    if not hits:
-                        return reasons, unsure
-                    for uuid, why in hits.items():
-                        label = "at {:g}/{:g} mm: ".format(*trying[uuid])
-                        reasons.setdefault(uuid, []).append(label + "; ".join(why))
-                        if fallback is not None and trying[uuid] == target:
-                            trying[uuid] = fallback
-                        else:
-                            del trying[uuid]
-                for uuid in list(trying):  # not settled in time: not changed
+            size_of: dict[str, Size] = dict.fromkeys(chosen, target)
+            for run in range(_MAX_ROUNDS + 1):
+                text, written = set_via_sizes(original, size_of)
+                for uuid in set(size_of) - written:  # not a plain via in the file
+                    reasons[uuid] = ["the saved board has it with sizes per layer"]
+                    del size_of[uuid]
+                copy.write_text(text, encoding="utf-8")
+                after = _drc(copy, f"run{run}")
+                found = new_findings(before, after)
+                hits = blame(found, set(size_of), order)
+                unsure = [e for e in found if not blame([e], set(size_of), order)]
+                if not hits or run == _MAX_ROUNDS:
+                    break
+                for uuid, why in hits.items():
+                    reasons.setdefault(uuid, []).append(
+                        f"at {_text(size_of[uuid])}: " + "; ".join(why)
+                    )
+                    if fallback is not None and size_of[uuid] == target:
+                        size_of[uuid] = fallback
+                    else:
+                        del size_of[uuid]
+            if hits:  # not settled: nothing of this is trusted
+                for uuid in hits:
                     reasons.setdefault(uuid, []).append("not settled within the check rounds")
-                    del trying[uuid]
-                return reasons, unsure
+                    del size_of[uuid]
+                unsure = unsure or [{"description": "the check did not settle", "items": []}]
+            # A fallback that is the via's own size changes nothing: it stays blocked.
+            for uuid in [u for u, s in size_of.items() if s == original_size[u]]:
+                del size_of[uuid]
 
-            # First all at once; then the ones that did not fit at the new size are
-            # tried again one group at a time against the settled ones, as some were
-            # only blocked by a neighbour that has since fallen back or stayed.
-            first = dict.fromkeys(chosen, target)
-            blocked, unsure = settle({}, first)
-            settled = {u: s for u, s in first.items() if s == target}
-            retry = dict.fromkeys((u for u in chosen if u not in settled), target)
-            if retry and len(retry) < len(chosen):
-                blocked, unsure = settle(settled, retry)
-                size_of = {**settled, **retry}
-            else:
-                size_of = first
+            confirmed: list[str] = []
+            unchanged: list[str] = []
+            divergent: list[str] = []
+            unknown: list[str] = []
+            stopped = ""
+            if not dry_run and size_of and not unsure:
+                try:
+                    with board_transaction() as live:
+                        # The board must be as it was checked: same copy, same vias.
+                        if _snapshot(live, work / "b") != original:
+                            raise _DriftError("the board changed while it was being checked")
+                        fresh: dict[str, Any] = {
+                            item.id.value: item
+                            for item in live.get_items_by_id([chosen[u].id for u in size_of])
+                        }
+                        for uuid in size_of:
+                            item = fresh.get(uuid)
+                            if item is None or (
+                                item.proto.SerializeToString(deterministic=True)
+                                != chosen[uuid].proto.SerializeToString(deterministic=True)
+                            ):
+                                raise _DriftError(f"via {uuid} changed while the board was checked")
+                        for uuid, size in size_of.items():
+                            _set_size(fresh[uuid], size)
+                        try:
+                            live.update_items([fresh[u] for u in size_of])
+                        except Exception as exc:  # noqa: BLE001 - outcome checked below
+                            stopped = f"KiCad's answer to the update was lost ({exc})"
+                        try:
+                            back = {
+                                item.id.value: item
+                                for item in live.get_items_by_id([chosen[u].id for u in size_of])
+                            }
+                        except Exception as exc:  # noqa: BLE001
+                            stopped = (stopped + "; " if stopped else "") + (
+                                f"the vias could not be read back ({exc})"
+                            )
+                            back = None
+                except _DriftError as exc:
+                    return (
+                        f"Nothing changed: {exc}. Run pcb_resize_vias again on the board as "
+                        "it is now."
+                    )
+                for uuid, size in size_of.items():
+                    label = f"{_where(chosen[uuid])} (to {_text(size)})"
+                    item = back.get(uuid) if back is not None else None
+                    if back is None:
+                        unknown.append(label)
+                    elif item is not None and _exact(item, size):
+                        confirmed.append(uuid)
+                    elif item is not None and _exact(item, original_size[uuid]):
+                        unchanged.append(label)
+                    else:
+                        divergent.append(label)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-        fit = {u: s for u, s in size_of.items() if s == target}
-        fit_fallback = {u: s for u, s in size_of.items() if s != target}
-        final_blocked = {u: r for u, r in blocked.items() if u not in size_of}
+        fit = [u for u, s in size_of.items() if s == target]
+        fit_fallback = [u for u, s in size_of.items() if s != target]
+        blocked = {u: r for u, r in reasons.items() if u not in size_of}
 
         def listed(title: str, lines: list[str]) -> list[str]:
             shown = [f"  - {line}" for line in lines[:max_listed]]
             more = [f"  (+{len(lines) - max_listed} more)"] if len(lines) > max_listed else []
             return [f"{title} ({len(lines)}):", *shown, *more] if lines else []
 
-        size_text = "{:g}/{:g} mm".format(*target)
-        lines: list[str] = []
-        applied: list[str] = []
-        unconfirmed: list[str] = []
-        if not dry_run and unsure:
-            lines.append(
-                "Nothing was changed: with these sizes KiCad's DRC also reports new findings "
-                "that name none of the resized vias (below). Narrow the set with uuids or "
-                "nets, or check them with the dry run."
-            )
-        elif not dry_run and size_of:
-            for uuid, (diameter, drill) in size_of.items():
-                _set_size(chosen[uuid], diameter, drill)
-            with board_transaction() as live:
-                live.update_items([chosen[u] for u in size_of])
-                fresh = {
-                    item.id.value: item
-                    for item in live.get_items_by_id([chosen[u].id for u in size_of])
-                }
-            for uuid, wanted in size_of.items():
-                item = fresh.get(uuid)
-                got = _size_mm(item) if item is not None else None
-                if got is not None and all(
-                    abs(a - b) <= _TOLERANCE_MM for a, b in zip(got, wanted, strict=True)
-                ):
-                    applied.append(uuid)
-                else:
-                    unconfirmed.append(_where(chosen[uuid]))
         head = "Dry run, nothing changed" if dry_run else "Resize"
-        lines.insert(
-            0,
-            f"{head}: {len(chosen)} via(s) to {size_text}; fit {len(fit)}"
-            + (f", fit at fallback {fallback[0]:g}/{fallback[1]:g} mm {len(fit_fallback)}"
-               if fallback else "")
-            + f", blocked {len(final_blocked)}"
+        lines = [
+            f"{head}: {len(chosen)} via(s) to {_text(target)}; fit {len(fit)}"
+            + (f", fit at fallback {_text(fallback)} {len(fit_fallback)}" if fallback else "")
+            + f", blocked {len(blocked)}"
             + (f", already that size {already}" if already else "")
             + (f", left alone {len(skipped)}" if skipped else "")
-            + ". Checked with KiCad's DRC on a copy of the open board (board rules, zones "
-            "refilled).",
-        )  # fmt: skip
-        if applied:
-            lines.append(
-                f"Resized {len(applied)} via(s). Zones were not refilled on the board: run "
-                f"pcb_refill_zones(), then check. {PERSISTENCE_HINT}"
-            )
-        lines += listed(f"Fit at {size_text}", [_where(chosen[u]) for u in fit])
+            + ". Checked with KiCad's DRC on a copy of the open board (its rules; zones "
+            "refilled, so other nets' pours recede around a grown via)."
+        ]
+        if not dry_run:
+            if unsure:
+                lines.append(
+                    "Nothing was changed: with these sizes KiCad's DRC also reports new or "
+                    "changed findings that name none of the resized vias (below). Narrow the "
+                    "set with uuids or nets."
+                )
+            elif stopped or unchanged or divergent or unknown:
+                lines.append(
+                    f"Stopped: {stopped or 'KiCad did not apply every size'}. Resized and "
+                    f"confirmed {len(confirmed)} of {len(size_of)}; the checked combination "
+                    "was not confirmed. Look at the vias below (pcb_get_vias) before trying "
+                    "again, then run pcb_refill_zones() and a DRC before saving."
+                )
+            elif confirmed:
+                lines.append(
+                    f"Resized {len(confirmed)} via(s), each read back. Zones were not refilled "
+                    f"on the board: run pcb_refill_zones() and a DRC. {PERSISTENCE_HINT}"
+                )
+        lines += listed(f"Fit at {_text(target)}", [_where(chosen[u]) for u in fit])
         if fallback:
             lines += listed(
-                f"Fit at {fallback[0]:g}/{fallback[1]:g} mm",
-                [f"{_where(chosen[u])} ({blocked[u][0]})" for u in fit_fallback],
+                f"Fit at {_text(fallback)}",
+                [f"{_where(chosen[u])} ({reasons[u][0]})" for u in fit_fallback],
             )
         lines += listed(
             "Blocked, not changed",
-            [f"{_where(chosen[u])}: {' | '.join(r)}" for u, r in final_blocked.items()],
+            [f"{_where(chosen[u])}: {' | '.join(r)}" for u, r in blocked.items()],
+        )
+        still = blame(new_findings({}, after), set(size_of), [])
+        lines += listed(
+            "Fit, but still named in a DRC finding that was there before",
+            [f"{_where(chosen[u])}: {'; '.join(r)}" for u, r in still.items()],
         )
         lines += listed("Left alone", skipped)
-        lines += listed("New DRC findings naming no resized via", [describe(e, "") for e in unsure])
-        lines += listed("Not confirmed by KiCad, check these", unconfirmed)
+        lines += listed(
+            "New or changed DRC findings naming no resized via", [describe(e, "") for e in unsure]
+        )
+        lines += listed("Read back unchanged", unchanged)
+        lines += listed("Read back with another size", divergent)
+        lines += listed("Not known whether changed", unknown)
         return "\n".join(lines)

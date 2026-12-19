@@ -65,14 +65,14 @@ def _uuid(text: str, spans: list[tuple[int, int]]) -> str | None:
     return None
 
 
-def _mm(value: float) -> str:
-    return f"{value:.6f}".rstrip("0").rstrip(".")
+def _mm(nm: int) -> str:
+    return f"{nm / 1_000_000:.6f}".rstrip("0").rstrip(".")
 
 
-def set_via_sizes(text: str, sizes: dict[str, tuple[float, float]]) -> tuple[str, set[str]]:
+def set_via_sizes(text: str, sizes: dict[str, tuple[int, int]]) -> tuple[str, set[str]]:
     """The board text with each listed via's ``(size)`` and ``(drill)`` replaced.
 
-    ``sizes`` maps a via's UUID to ``(diameter_mm, drill_mm)``. Only plain vias are
+    ``sizes`` maps a via's UUID to ``(diameter, drill)`` in nm. Only plain vias are
     changed: one with a ``padstack`` (sizes per layer) is left as it is. Returns the
     new text and the UUIDs that were changed.
     """
@@ -98,6 +98,24 @@ def set_via_sizes(text: str, sizes: dict[str, tuple[float, float]]) -> tuple[str
     return text, done
 
 
+def check_report(report: dict[str, Any]) -> dict[str, Any]:
+    """The report, if both finding lists are there and well formed; else ValueError."""
+    for key in ("violations", "unconnected_items"):
+        entries = report.get(key)
+        if not isinstance(entries, list):
+            raise ValueError(f"KiCad's DRC report has no {key} list")
+        for entry in entries:
+            items = entry.get("items") if isinstance(entry, dict) else None
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("type"), str)
+                or not isinstance(items, list)
+                or not all(isinstance(i, dict) and isinstance(i.get("uuid"), str) for i in items)
+            ):
+                raise ValueError(f"KiCad's DRC report has a {key} entry that cannot be read")
+    return report
+
+
 def _entries(report: dict[str, Any]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for key in ("violations", "unconnected_items"):
@@ -107,17 +125,30 @@ def _entries(report: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-def _key(entry: dict[str, Any]) -> tuple[str, frozenset[str]]:
-    items = entry.get("items") or []
-    uuids = frozenset(str(i.get("uuid", "")) for i in items if isinstance(i, dict))
-    return str(entry.get("type", "")), uuids
+def _key(entry: dict[str, Any]) -> tuple[str, str, str, tuple[tuple[str, str], ...]]:
+    """A finding as compared: its type, severity, text (rule and measured gap) and
+    items (UUID and description, which has the layer). A gap that got smaller, a
+    different rule or a different layer is a different finding."""
+    items = tuple(
+        sorted(
+            (str(i.get("uuid", "")), str(i.get("description", "")))
+            for i in entry.get("items") or []
+            if isinstance(i, dict)
+        )
+    )
+    return (
+        str(entry.get("type", "")),
+        str(entry.get("severity", "")),
+        str(entry.get("description", "")),
+        items,
+    )
 
 
 def new_findings(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
     """DRC findings (violations and unconnected items) in ``after`` but not ``before``.
 
-    A finding is its type and the UUIDs of its items; a finding that was there
-    already (as often as before) is not new.
+    Findings are compared whole (see ``_key``), as often as they occur: one that
+    changed in any way is new.
     """
     seen = Counter(_key(entry) for entry in _entries(before))
     new: list[dict[str, Any]] = []
@@ -141,12 +172,24 @@ def describe(entry: dict[str, Any], about: str) -> str:
     return f"{what}" + (f" with {'; '.join(others)}" if others else "")
 
 
-def blame(findings: Iterable[dict[str, Any]], watched: set[str]) -> dict[str, list[str]]:
-    """For each watched UUID, the new findings that involve it, described."""
+def blame(
+    findings: Iterable[dict[str, Any]], watched: set[str], order: list[str] | None = None
+) -> dict[str, list[str]]:
+    """For each watched UUID, the findings that involve it, described.
+
+    With ``order``, a finding that names several watched UUIDs is blamed on the
+    last of them in that order only (the earlier one keeps its size).
+    """
+    rank = {uuid: i for i, uuid in enumerate(order or [])}
     out: dict[str, list[str]] = {}
     for entry in findings:
-        for item in entry.get("items") or []:
-            uuid = item.get("uuid") if isinstance(item, dict) else None
-            if uuid in watched:
-                out.setdefault(str(uuid), []).append(describe(entry, str(uuid)))
+        named = [
+            str(item.get("uuid"))
+            for item in entry.get("items") or []
+            if isinstance(item, dict) and item.get("uuid") in watched
+        ]
+        if order and named:
+            named = [max(named, key=lambda u: rank.get(u, -1))]
+        for uuid in dict.fromkeys(named):
+            out.setdefault(uuid, []).append(describe(entry, uuid))
     return out
