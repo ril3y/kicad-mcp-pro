@@ -15,20 +15,12 @@ from dataclasses import dataclass, field
 
 from .sexpr import _unescape_sexpr_string, top_level_blocks
 
-_FLOAT = r"-?\d+(?:\.\d+)?(?:[eE]-?\d+)?"
-_XY = {
-    key: re.compile(rf"\({key}\s+({_FLOAT})\s+({_FLOAT})\)")
-    for key in ("start", "mid", "end", "at")
-}
-_WIDTH = re.compile(rf"\(width\s+({_FLOAT})\)")
-_SIZE = re.compile(rf"\(size\s+({_FLOAT})")
-_DRILL = re.compile(rf"\(drill\s+({_FLOAT})")
-_LAYER = re.compile(r'\(layer\s+"([^"]+)"\)')
-_LAYERS = re.compile(r"\(layers((?:\s+\"[^\"]+\")+)\s*\)")
-_UUID = re.compile(r'\((?:uuid|tstamp)\s+"?([^\s")]+)"?\)')
-_NET_NAME = re.compile(r'\(net\s+"((?:\\.|[^"\\])*)"\)')
-_NET_CODE = re.compile(r"\(net\s+(\d+)\)")
-_NET_DECL = re.compile(r'\(net\s+(\d+)\s+"((?:\\.|[^"\\])*)"\)')
+_FLOAT = r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+_TWO = re.compile(rf"\(\s*\S+\s+({_FLOAT})\s+({_FLOAT})\s*\)", re.S)
+_ONE = re.compile(rf"\(\s*\S+\s+({_FLOAT})(?:\s+{_FLOAT})?\s*\)", re.S)
+_TEXT = re.compile(r'\(\s*\S+\s+"?((?:\\.|[^"\\\s()])*)"?\s*\)', re.S)
+_QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"')
+_NET_DECL = re.compile(r'\(\s*net\s+(\d+)\s+"((?:\\.|[^"\\])*)"\s*\)', re.S)
 
 Point = tuple[float, float]
 
@@ -44,8 +36,13 @@ class CopperItem:
     start: Point
     end: Point
     mid: Point | None = None  # arcs only
-    width: float = 0.0  # tracks and arcs: width; vias: size
+    width: float = 0.0  # tracks and arcs: width; vias: front copper size
     drill: float = 0.0
+    # Vias: copper sizes other than the front, by padstack mode, e.g.
+    # (("inner", 0.5), ("B.Cu", 0.6)) for front/inner/back; () for one size.
+    sizes: tuple[tuple[str, float], ...] = ()
+    # Vias: back-drills as (kind, size, from layer, to layer).
+    backdrills: tuple[tuple[str, float, str, str], ...] = ()
 
     @property
     def length(self) -> float:
@@ -62,7 +59,9 @@ class CopperItem:
             return None if p is None else (round(p[0], 4), round(p[1], 4))
 
         return (self.kind, self.net, self.layer, r(self.start), r(self.end), r(self.mid),
-                round(self.width, 4), round(self.drill, 4))  # fmt: skip
+                round(self.width, 4), round(self.drill, 4),
+                tuple((k, round(v, 4)) for k, v in self.sizes),
+                tuple((k, round(v, 4), a, b) for k, v, a, b in self.backdrills))  # fmt: skip
 
 
 def arc_length(start: Point, mid: Point, end: Point) -> float:
@@ -84,17 +83,47 @@ def arc_length(start: Point, mid: Point, end: Point) -> float:
     return radius * sweep
 
 
-def _xy(block: str, key: str) -> Point | None:
-    match = _XY[key].search(block)
+def _children(block: str) -> dict[str, list[str]]:
+    """An item's direct children by head, in order: (layer ...) etc."""
+    _head, children = top_level_blocks(block, "an item")
+    out: dict[str, list[str]] = {}
+    for start, end, head, _atom in children:
+        inner = block[start:end]
+        out.setdefault(head, []).append(inner)
+    return out
+
+
+def _point(kids: dict[str, list[str]], key: str) -> Point | None:
+    found = kids.get(key)
+    match = _TWO.fullmatch(found[0].strip()) if found else None
     return (float(match.group(1)), float(match.group(2))) if match else None
+
+
+def _number(kids: dict[str, list[str]], key: str) -> float | None:
+    found = kids.get(key)
+    match = _ONE.fullmatch(found[0].strip()) if found else None
+    return float(match.group(1)) if match else None
+
+
+def _text(kids: dict[str, list[str]], key: str) -> str | None:
+    found = kids.get(key)
+    match = _TEXT.fullmatch(found[0].strip()) if found else None
+    return _unescape_sexpr_string(match.group(1)) if match else None
+
+
+def _names(block: str) -> list[str]:
+    return [_unescape_sexpr_string(m) for m in _QUOTED.findall(block)]
 
 
 def parse_copper(text: str, where: str = "the board") -> tuple[list[CopperItem], int]:
     """The board's tracks, arcs and vias, and how many such items could not be read.
 
-    Raises ValueError when the text is not one well-formed s-expression.
+    Raises ValueError when the text is not one well-formed s-expression or is not
+    a board.
     """
-    _head, children = top_level_blocks(text, where)
+    head, children = top_level_blocks(text, where)
+    if head != "kicad_pcb":
+        raise ValueError(f"{where} is not a KiCad board (it starts with '{head or '?'}').")
     codes = {
         int(m.group(1)): _unescape_sexpr_string(m.group(2))
         for start, end, head, _atom in children
@@ -107,8 +136,10 @@ def parse_copper(text: str, where: str = "the board") -> tuple[list[CopperItem],
     for start, end, head, _atom in children:
         if head not in ("segment", "arc", "via"):
             continue
-        block = text[start:end]
-        item = _read_item(head, block, codes)
+        try:
+            item = _read_item(head, text[start:end], codes)
+        except ValueError:
+            item = None
         if item is None:
             unreadable += 1
         else:
@@ -117,35 +148,74 @@ def parse_copper(text: str, where: str = "the board") -> tuple[list[CopperItem],
 
 
 def _read_item(head: str, block: str, codes: dict[int, str]) -> CopperItem | None:
-    uuid = _UUID.search(block)
-    if uuid is None:
+    kids = _children(block)
+    uuid = _text(kids, "uuid") or _text(kids, "tstamp")
+    if not uuid:
         return None
-    name = _NET_NAME.search(block)
-    if name is not None:
-        net = _unescape_sexpr_string(name.group(1))
-    else:
-        code = _NET_CODE.search(block)
-        net = codes.get(int(code.group(1)), "") if code else ""
+    net = ""
+    if "net" in kids:
+        quoted = _QUOTED.search(kids["net"][0])
+        if quoted:
+            net = _unescape_sexpr_string(quoted.group(1))
+        else:
+            code = _number(kids, "net")
+            net = codes.get(int(code), "") if code is not None else ""
     if head == "via":
-        at = _xy(block, "at")
-        layers = _LAYERS.search(block)
-        size, drill = _SIZE.search(block), _DRILL.search(block)
-        if at is None or layers is None or size is None:
+        at, size, drill = _point(kids, "at"), _number(kids, "size"), _number(kids, "drill")
+        layers = _names(kids["layers"][0]) if "layers" in kids else []
+        if at is None or size is None or len(layers) < 2:
             return None
-        names = ",".join(re.findall(r'"([^"]+)"', layers.group(1)))
         return CopperItem(
-            "via", uuid.group(1), net, names, at, at, None, float(size.group(1)),
-            float(drill.group(1)) if drill else 0.0,
+            "via", uuid, net, ",".join(layers), at, at, None, size, drill or 0.0,
+            _file_sizes(kids), _file_backdrills(kids),
         )  # fmt: skip
-    a, b = _xy(block, "start"), _xy(block, "end")
-    width, layer = _WIDTH.search(block), _LAYER.search(block)
-    if a is None or b is None or width is None or layer is None:
+    a, b = _point(kids, "start"), _point(kids, "end")
+    width = _number(kids, "width")
+    layer = _names(kids["layer"][0]) if "layer" in kids else []
+    if a is None or b is None or width is None or not layer:
         return None
-    mid = _xy(block, "mid") if head == "arc" else None
+    mid = _point(kids, "mid") if head == "arc" else None
     if head == "arc" and mid is None:
         return None
     kind = "arc" if head == "arc" else "track"
-    return CopperItem(kind, uuid.group(1), net, layer.group(1), a, b, mid, float(width.group(1)))
+    return CopperItem(kind, uuid, net, layer[0], a, b, mid, width)
+
+
+def _file_sizes(kids: dict[str, list[str]]) -> tuple[tuple[str, float], ...]:
+    if "padstack" not in kids:
+        return ()
+    stack = _children(kids["padstack"][0])
+    sizes: list[tuple[str, float]] = []
+    for layer in stack.get("layer", []):
+        name = _QUOTED.search(layer)  # (layer "Inner" (size 0.5)): the name comes first
+        size = _number(_children(layer), "size")
+        if name and size is not None:
+            label = _unescape_sexpr_string(name.group(1))
+            sizes.append(("inner" if label == "Inner" else label, size))
+    return tuple(sorted(sizes))
+
+
+def _file_backdrills(kids: dict[str, list[str]]) -> tuple[tuple[str, float, str, str], ...]:
+    out: list[tuple[str, float, str, str]] = []
+    for kind in ("backdrill", "tertiary_drill"):
+        for block in kids.get(kind, []):
+            inner = _children(block)
+            size = _number(inner, "size")
+            layers = _names(inner["layers"][0]) if "layers" in inner else []
+            if size is not None and len(layers) == 2:
+                out.append((kind, size, layers[0], layers[1]))
+    return tuple(out)
+
+
+def duplicates(items: Iterable[CopperItem]) -> list[str]:
+    """UUIDs that more than one item carries."""
+    seen: set[str] = set()
+    repeated: list[str] = []
+    for item in items:
+        if item.uuid in seen and item.uuid not in repeated:
+            repeated.append(item.uuid)
+        seen.add(item.uuid)
+    return repeated
 
 
 @dataclass
