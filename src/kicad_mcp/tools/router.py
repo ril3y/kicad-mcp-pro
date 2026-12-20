@@ -78,6 +78,7 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
             "pcb_get_vias",
             "pcb_check_copper",
             "pcb_diff_copper",
+            "pcb_render_focus",
             "pcb_get_footprints",
             "pcb_get_nets",
             "pcb_get_zones",
