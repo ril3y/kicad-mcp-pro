@@ -108,26 +108,33 @@ class _Board:
         self.fail_update = False
         self.readback_empty = False
         self.project = "{}"
-        self.copy_rules = True
 
     @property
     def document(self) -> Any:  # noqa: ANN401
         doc = base_types_pb2.DocumentSpecifier()
         doc.board_filename = "pcb.kicad_pcb"
         doc.project.path = str(self.folder)
+        doc.project.name = "pcb"
         return doc
+
+    @property
+    def project(self) -> str:
+        return (self.folder / "pcb.kicad_pro").read_text(encoding="utf-8")
+
+    @project.setter
+    def project(self, text: str) -> None:
+        (self.folder / "pcb.kicad_pro").write_text(text, encoding="utf-8")
 
     def get_vias(self) -> list[Via]:
         return [_copy(v) for v in self.vias.values()]
 
-    def save_as(self, path: str, overwrite: bool, include_project: bool) -> None:
+    def get_as_string(self) -> str:
         self.saves += 1
         self.on_save(self.saves)
-        Path(path).write_text(_BOARD, encoding="utf-8")
-        Path(path).with_suffix(".kicad_pro").write_text(self.project, encoding="utf-8")
-        rules = self.folder / "pcb.kicad_dru"
-        if rules.is_file() and self.copy_rules:  # KiCad copies it next to the copy
-            Path(path).with_suffix(".kicad_dru").write_bytes(rules.read_bytes())
+        return _BOARD
+
+    def save_as(self, path: str, overwrite: bool, include_project: bool) -> None:
+        raise AssertionError("save_as writes the user's project settings; never used")
 
     def update_items(self, items: list[Via]) -> list[Via]:
         for item in items:
@@ -288,17 +295,30 @@ async def test_a_new_finding_naming_no_resized_via_stops_a_real_run(
 
 
 @pytest.mark.anyio
-async def test_a_copy_without_the_custom_rules_is_not_checked(
+async def test_the_copy_uses_the_saved_project_and_rules_and_writes_none_of_them(
     server: tuple[Any, _Board], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from kicad_mcp.tools import pcb_via_tools
     from tests.conftest import call_tool_text
 
     mcp, _board = server
-    monkeypatch.setattr(pcb_via_tools, "_drc", _scripted_drc({}))
-    _board.copy_rules = False  # the copy is made, the rules file is not copied
+    seen: dict[str, bytes] = {}
+
+    def drc(board_file: Path, name: str) -> dict[str, Any]:
+        seen.setdefault("rules", board_file.with_suffix(".kicad_dru").read_bytes())
+        seen.setdefault("project", board_file.with_suffix(".kicad_pro").read_bytes())
+        return {"violations": [], "unconnected_items": []}
+
+    monkeypatch.setattr(pcb_via_tools, "_drc", drc)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
     text = await call_tool_text(mcp, "pcb_resize_vias", _ARGS)
-    assert "lacks its custom rules (pcb.kicad_dru)" in text
+    assert "unsaved Board Setup changes are not included" in text
+    assert seen == {"rules": _RULES.encode(), "project": b"{}"}
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+    (tmp_path / "pcb.kicad_pro").unlink()
+    text = await call_tool_text(mcp, "pcb_resize_vias", _ARGS)
+    assert "project file is missing or not saved yet" in text
 
 
 @pytest.mark.anyio

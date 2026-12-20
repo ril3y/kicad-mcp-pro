@@ -15,6 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from ..connection import PERSISTENCE_HINT, board_transaction, get_board
 from ..utils.units import nm_to_mm
 from ..utils.via_resize import blame, check_report, describe, new_findings, set_via_sizes
+from .board_snapshot import SAVED_SETTINGS_NOTE, snapshot
 
 _TOLERANCE_NM = 500  # a size filter matches within 0.0005 mm
 _MAX_ROUNDS = 8
@@ -72,49 +73,6 @@ def _drc(board_file: Path, name: str) -> dict[str, Any]:
     if report is None:
         raise RuntimeError(error or "KiCad wrote no DRC report")
     return check_report(cast(dict[str, Any], report))
-
-
-def _rules_file(board: Any) -> Path | None:  # noqa: ANN401
-    """The open board's custom rules file (.kicad_dru), as KiCad finds it."""
-    document = board.document
-    if not document.board_filename or not document.project.path:
-        return None
-    name = Path(document.board_filename).with_suffix(".kicad_dru").name
-    return Path(document.project.path) / name
-
-
-def _snapshot(board: Any, folder: Path) -> tuple[str, tuple[Any, ...]]:  # noqa: ANN401
-    """Save a copy of the open board with its project and rules.
-
-    Returns the board text, and everything the check depends on: which document
-    it is, the board, the project settings and the custom rules (as copied, and
-    the source file). Two snapshots with the same second part were checked alike.
-    """
-    folder.mkdir()
-    copy = folder / "board.kicad_pcb"
-    document = board.document
-    board.save_as(str(copy), overwrite=True, include_project=True)
-    project = folder / "board.kicad_pro"
-    if not copy.is_file() or not project.is_file():
-        raise RuntimeError("KiCad did not save a copy of the board with its project")
-    source = _rules_file(board)
-    source_rules = source.read_bytes() if source is not None and source.is_file() else None
-    copied = folder / "board.kicad_dru"
-    copied_rules = copied.read_bytes() if copied.is_file() else None
-    if source_rules is not None and copied_rules != source_rules:
-        raise RuntimeError(
-            f"KiCad's copy of the board lacks its custom rules ({source.name if source else ''}"
-            "), so the check could not use them"
-        )
-    text = copy.read_text(encoding="utf-8")
-    identity = (
-        document.SerializeToString(deterministic=True),
-        text,
-        project.read_bytes(),
-        copied_rules,
-        source_rules,
-    )
-    return text, identity
 
 
 def register(mcp: FastMCP) -> None:
@@ -239,8 +197,7 @@ def register(mcp: FastMCP) -> None:
         unsure: list[dict[str, Any]] = []
         after: dict[str, Any] = {}
         try:
-            original, checked = _snapshot(board, work / "a")
-            copy = work / "a" / "board.kicad_pcb"
+            copy, original, checked = snapshot(board, work / "a", need_project=True)
             before = _drc(copy, "before")
             size_of: dict[str, Size] = dict.fromkeys(chosen, target)
             for run in range(_MAX_ROUNDS + 1):
@@ -283,7 +240,7 @@ def register(mcp: FastMCP) -> None:
                         # The board must be as it was checked: same copy, same vias.
                         # The board, its document, project settings and rules must be
                         # exactly as checked.
-                        if _snapshot(live, work / "b")[1] != checked:
+                        if snapshot(live, work / "b", need_project=True)[2] != checked:
                             raise _DriftError(
                                 "the board, its project settings or its rules changed while it "
                                 "was being checked"
@@ -357,7 +314,7 @@ def register(mcp: FastMCP) -> None:
             + (f", already that size {already}" if already else "")
             + (f", left alone {len(skipped)}" if skipped else "")
             + ". Checked with KiCad's DRC on a copy of the open board (its rules; zones "
-            "refilled, so other nets' pours recede around a grown via)."
+            "refilled, so other nets' pours recede around a grown via). " + SAVED_SETTINGS_NOTE
         ]
         if not dry_run:
             if unsure:
