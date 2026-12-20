@@ -44,7 +44,8 @@ def _saved_board(board: Any) -> Path:  # noqa: ANN401 - kipy Board
 
     KiCad gives the board's file name and the project folder, not the board's own
     folder, so the configured board file is used when there is one; it must have the
-    open board's name.
+    open board's name. (Today ``get_board`` already refuses a board kept in a
+    subfolder of its project; this keeps the comparison safe if that changes.)
     """
     document = board.document
     name = str(document.board_filename)
