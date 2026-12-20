@@ -1,9 +1,10 @@
 """pcb_render_focus: a close picture of parts, a net or an area of the board.
 
-The picture is drawn from the board as KiCad has it in memory: the open board is
-saved to a private copy (the user's files are not touched) and ``kicad-cli`` plots
-that copy. Without an open board, only an explicit area of the saved file can be
-drawn, because the parts and nets are located through KiCad.
+The picture is drawn from the board as KiCad has it in memory. The board's file text
+is fetched from KiCad (nothing is saved; see ``board_snapshot``), written to a private
+folder with the saved project settings, and plotted with ``kicad-cli``. Without an
+open board, only an explicit area of the saved file can be drawn, because the parts
+and nets are located through KiCad.
 """
 
 from __future__ import annotations
@@ -21,22 +22,29 @@ from kipy.proto.common.types import KiCadObjectType
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.utilities.types import Image
 
-from ..connection import KiCadConnectionError, get_board
+from ..connection import KiCadConnectionError, get_board, open_board_relation
 from ..errors import KiCadMcpError
 from ..utils.units import nm_to_mm
 from . import datasheet as _datasheet
 from . import export_support
+from .board_snapshot import snapshot
 from .metadata import requires_dependency
 
 Box = tuple[float, float, float, float]  # x1, y1, x2, y2 in board millimetres
+Point = tuple[float, float]
+# centre x, centre y, radius, start angle, sweep (radians), width
+Arc = tuple[float, float, float, float, float, float]
 
 _MM_PER_POINT = 25.4 / 72
 MAX_PIXELS = 2000
 _AUTO_PIXELS = 1600
+_MIN_PIXELS = 8
+_ARC_ERROR_PIXELS = 0.25
 _BACKGROUNDS = {"dark": "#001023", "light": "#FFFFFF"}
 _HIGHLIGHT = (255, 64, 255)
 _MAX_AREA_MM = 2000.0
 _DEFAULT_LAYERS = "F.Cu,F.SilkS,F.Mask,Edge.Cuts"
+_ATTEMPTS = 2
 
 
 def _mm(value: Any) -> float:  # noqa: ANN401 - kipy nm integer
@@ -75,8 +83,8 @@ def parse_area(text: str) -> Box:
     return box
 
 
-def _measure(board: Any, items: Sequence[Any]) -> list[Box]:  # noqa: ANN401
-    """Bounding boxes of ``items`` that KiCad can measure, in one request where possible."""
+def _measure(board: Any, items: Sequence[Any]) -> list[Box | None]:  # noqa: ANN401
+    """Bounding box of each item, None where KiCad gives none even when asked alone."""
     if not items:
         return []
     try:
@@ -84,20 +92,20 @@ def _measure(board: Any, items: Sequence[Any]) -> list[Box]:  # noqa: ANN401
     except Exception:  # noqa: BLE001 - ask item by item instead
         answer = []
     if len(answer) != len(items):
-        answer = []
-        for item in items:
+        answer = [None] * len(items)
+    boxes: list[Box | None] = []
+    for item, box in zip(items, answer, strict=True):
+        if box is None:
             try:
-                answer.append(board.get_item_bounding_box(item))
+                box = board.get_item_bounding_box(item)
             except Exception:  # noqa: BLE001
-                answer.append(None)
-    return [_box(box) for box in answer if box is not None]
+                box = None
+        boxes.append(None if box is None else _box(box))
+    return boxes
 
 
-def _footprints(board: Any, references: Sequence[str]) -> tuple[list[Any], list[str]]:  # noqa: ANN401
-    wanted = {ref.strip() for ref in references if ref.strip()}
-    found = [fp for fp in board.get_footprints() if str(fp.reference_field.text.value) in wanted]
-    have = {str(fp.reference_field.text.value) for fp in found}
-    return found, sorted(wanted - have)
+def _reference(footprint: Any) -> str:  # noqa: ANN401
+    return str(footprint.reference_field.text.value)
 
 
 _NET_TYPES = [
@@ -119,79 +127,92 @@ def _kind(item: Any) -> str:  # noqa: ANN401
     return type(item).__name__
 
 
-def _arc_points(item: Any) -> list[tuple[float, float]]:  # noqa: ANN401 - kipy ArcTrack
-    """Points along an arc track, from start through mid to end."""
+def _arc(item: Any) -> Arc | None:  # noqa: ANN401 - kipy ArcTrack
+    """The circle and sweep of an arc track, None when its points lie on a line."""
     sx, sy = _mm(item.start.x), _mm(item.start.y)
     mx, my = _mm(item.mid.x), _mm(item.mid.y)
     ex, ey = _mm(item.end.x), _mm(item.end.y)
     d = 2 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my))
     if abs(d) < 1e-12:
-        return [(sx, sy), (mx, my), (ex, ey)]
-    ux = (
-        (sx**2 + sy**2) * (my - ey) + (mx**2 + my**2) * (ey - sy) + (ex**2 + ey**2) * (sy - my)
-    ) / d
-    uy = (
-        (sx**2 + sy**2) * (ex - mx) + (mx**2 + my**2) * (sx - ex) + (ex**2 + ey**2) * (mx - sx)
-    ) / d
-    radius = math.hypot(sx - ux, sy - uy)
+        return None
+    s2, m2, e2 = sx**2 + sy**2, mx**2 + my**2, ex**2 + ey**2
+    ux = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d
+    uy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d
     a0 = math.atan2(sy - uy, sx - ux)
     a1 = math.atan2(my - uy, mx - ux)
     a2 = math.atan2(ey - uy, ex - ux)
+    turn = 2 * math.pi
+    sweep = (a2 - a0) % turn
+    if (a1 - a0) % turn > sweep:  # the mid point lies the other way round
+        sweep -= turn
+    return (ux, uy, math.hypot(sx - ux, sy - uy), a0, sweep, _mm(item.width))
 
-    def ccw(a: float, b: float) -> float:
-        return (b - a) % (2 * math.pi)
 
-    sweep = ccw(a0, a2)
-    if ccw(a0, a1) > sweep:  # the mid point lies on the other way round
-        sweep -= 2 * math.pi
-    steps = max(4, int(abs(sweep) / (math.pi / 32)))
+def arc_points(arc: Arc, max_error_mm: float) -> list[Point]:
+    """Points along ``arc`` whose chords stay within ``max_error_mm`` of the circle."""
+    cx, cy, radius, a0, sweep, _width = arc
+    if radius <= max_error_mm:
+        steps = 1
+    else:
+        step = 2 * math.acos(1 - max_error_mm / radius)
+        steps = max(2, min(20_000, math.ceil(abs(sweep) / step)))
     return [
         (
-            ux + radius * math.cos(a0 + sweep * i / steps),
-            uy + radius * math.sin(a0 + sweep * i / steps),
+            cx + radius * math.cos(a0 + sweep * i / steps),
+            cy + radius * math.sin(a0 + sweep * i / steps),
         )
         for i in range(steps + 1)
     ]
 
 
 class _Overlay:
-    """Highlight shapes in board millimetres: lines, circles and boxes."""
+    """Highlight shapes in board millimetres: lines, arcs, circles and pad boxes."""
 
-    def __init__(self) -> None:
-        self.lines: list[tuple[list[tuple[float, float]], float]] = []
+    def __init__(self, board: Any, items: Sequence[Any]) -> None:  # noqa: ANN401
+        self.lines: list[tuple[Point, Point, float]] = []
+        self.arcs: list[Arc] = []
         self.circles: list[tuple[float, float, float]] = []
-        self.boxes: list[Box] = []
-
-    def add(self, board: Any, items: Sequence[Any]) -> None:  # noqa: ANN401
         pads = []
         for item in items:
             kind = _kind(item)
             if kind == "Track":
-                points = [
-                    (_mm(item.start.x), _mm(item.start.y)),
-                    (_mm(item.end.x), _mm(item.end.y)),
-                ]
-                self.lines.append((points, _mm(item.width)))
+                start = (_mm(item.start.x), _mm(item.start.y))
+                end = (_mm(item.end.x), _mm(item.end.y))
+                self.lines.append((start, end, _mm(item.width)))
             elif kind == "ArcTrack":
-                self.lines.append((_arc_points(item), _mm(item.width)))
+                arc = _arc(item)
+                if arc is None:
+                    start = (_mm(item.start.x), _mm(item.start.y))
+                    end = (_mm(item.end.x), _mm(item.end.y))
+                    self.lines.append((start, end, _mm(item.width)))
+                else:
+                    self.arcs.append(arc)
             elif kind == "Via":
                 stack = item.padstack.proto
                 size = _mm(stack.copper_layers[0].size.x_nm) if stack.copper_layers else 0.0
                 self.circles.append((_mm(item.position.x), _mm(item.position.y), size / 2))
             else:
                 pads.append(item)
-        self.boxes.extend(_measure(board, pads))
+        measured = _measure(board, pads)
+        self.boxes = [box for box in measured if box is not None]
+        self.unmeasured = len(measured) - len(self.boxes)
+
+    def key(self) -> tuple[Any, ...]:
+        return (self.lines, self.arcs, self.circles, self.boxes, self.unmeasured)
 
     def __bool__(self) -> bool:
-        return bool(self.lines or self.circles or self.boxes)
+        return bool(self.lines or self.arcs or self.circles or self.boxes)
 
 
 def _plot(pcb_file: Path, layers: str, background: str, folder: Path) -> Path:
     pdf_path = folder / "focus.pdf"
+    # Scale 1, not mirrored, no drill origin: the page then shows the board at its own
+    # coordinates (board millimetres from the page's top left corner).
     code, stdout, stderr = export_support._run_cli_variants(
         [
-            ["pcb", "export", "pdf", "--mode-single", "--layers", layers,
-             "--bg-color", _BACKGROUNDS[background], "--output", str(pdf_path), str(pcb_file)],
+            ["pcb", "export", "pdf", "--mode-single", "--scale", "1", "--layers", layers,
+             "--bg-color", _BACKGROUNDS[background], "--output", str(pdf_path),
+             str(pcb_file)],
         ]
     )  # fmt: skip
     if code != 0 or not pdf_path.is_file():
@@ -199,7 +220,7 @@ def _plot(pcb_file: Path, layers: str, background: str, folder: Path) -> Path:
     return pdf_path
 
 
-def _rasterise(
+def _rasterise(  # noqa: C901
     pdf: Path, area: Box, pixels_per_mm: float, overlay: _Overlay | None
 ) -> tuple[bytes, float, Box]:
     """PNG of ``area`` of the plotted page, with the overlay drawn on top.
@@ -227,6 +248,11 @@ def _rasterise(
             if pixels_per_mm <= 0:
                 pixels_per_mm = _AUTO_PIXELS / longest
             pixels_per_mm = min(pixels_per_mm, MAX_PIXELS / longest)
+            if min(x2 - x1, y2 - y1) * pixels_per_mm < _MIN_PIXELS:
+                raise ValueError(
+                    f"The picture would be under {_MIN_PIXELS} pixels on a side; give a "
+                    "larger area or a larger pixels_per_mm."
+                )
             scale = pixels_per_mm * _MM_PER_POINT  # pixels per PDF point
             crop = (
                 x1 / _MM_PER_POINT,
@@ -245,18 +271,23 @@ def _rasterise(
         draw = ImageDraw.Draw(layer)
         colour = (*_HIGHLIGHT, 150)
 
-        def px(x: float, y: float) -> tuple[float, float]:
-            return ((x - x1) * pixels_per_mm, (y - y1) * pixels_per_mm)
+        def px(point: Point) -> Point:
+            return ((point[0] - x1) * pixels_per_mm, (point[1] - y1) * pixels_per_mm)
 
-        for points, width in overlay.lines:
-            draw.line(
-                [px(*p) for p in points], fill=colour, width=max(2, round(width * pixels_per_mm))
-            )
+        def stroke(width_mm: float) -> int:
+            return max(2, round(width_mm * pixels_per_mm))
+
+        for start, end, width in overlay.lines:
+            draw.line([px(start), px(end)], fill=colour, width=stroke(width))
+        tolerance = _ARC_ERROR_PIXELS / pixels_per_mm
+        for arc in overlay.arcs:
+            points = [px(p) for p in arc_points(arc, tolerance)]
+            draw.line(points, fill=colour, width=stroke(arc[5]), joint="curve")
         for cx, cy, r in overlay.circles:
-            (ax, ay), rr = px(cx, cy), max(2.0, r * pixels_per_mm)
+            (ax, ay), rr = px((cx, cy)), max(2.0, r * pixels_per_mm)
             draw.ellipse((ax - rr, ay - rr, ax + rr, ay + rr), fill=colour)
         for bx1, by1, bx2, by2 in overlay.boxes:
-            draw.rectangle((*px(bx1, by1), *px(bx2, by2)), outline=(*_HIGHLIGHT, 230), width=2)
+            draw.rectangle((*px((bx1, by1)), *px((bx2, by2))), outline=(*_HIGHLIGHT, 230), width=3)
         image = PILImage.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
 
     buffer = io.BytesIO()
@@ -264,17 +295,21 @@ def _rasterise(
     return buffer.getvalue(), pixels_per_mm, (x1, y1, x2, y2)
 
 
-def _output_path(label: str) -> Path:
+def _write_new(label: str, data: bytes) -> Path:
+    """Write ``data`` to a new file in the output folder, never over another picture."""
     folder = export_support._ensure_output_dir() / "focus"
     folder.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9_.+-]+", "_", label).strip("_")[:60] or "area"
+    safe = re.sub(r"[^A-Za-z0-9_.+-]+", "_", label).strip("_.")[:60] or "area"
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    path = folder / f"{safe}-{stamp}.png"
-    count = 2
-    while path.exists():
-        path = folder / f"{safe}-{stamp}-{count}.png"
-        count += 1
-    return path
+    for count in range(1, 1000):
+        path = folder / (f"{safe}-{stamp}.png" if count == 1 else f"{safe}-{stamp}-{count}.png")
+        try:
+            with path.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            continue
+        return path
+    raise RuntimeError(f"Could not find a free file name for the picture in {folder}")
 
 
 def _fmt(box: Box) -> str:
@@ -295,12 +330,14 @@ def register(mcp: FastMCP) -> None:
         pixels_per_mm: float = 0.0,
         background: str = "dark",
         highlight_net: str = "",
+        saved_file: bool = False,
     ) -> list[Any]:
         """Return a close picture of some parts, a net or an area, from the board in memory.
 
-        Unsaved edits are shown: the open board is saved to a private copy for the
-        picture, and the board's own files are not touched. With no board open in
-        KiCad, only ``area`` works, and the saved file is drawn.
+        Unsaved edits are shown, and nothing is saved: KiCad hands over the board's
+        file text, which is drawn in a private folder with the project settings as
+        last saved. With no board open in KiCad (or another project's board), only
+        ``area`` works, and the saved file is drawn.
 
         Give exactly one of ``references``, ``net`` or ``area``.
 
@@ -317,12 +354,16 @@ def register(mcp: FastMCP) -> None:
             background: "dark" or "light".
             highlight_net: A net to draw over the picture in bright magenta
                 (tracks, vias and pad outlines), on whichever layer it runs.
+            saved_file: Draw ``area`` of the saved board file instead of the board in
+                memory, without asking KiCad.
 
         Returns the PNG path, the area drawn and where the board came from, then the
         picture itself.
         """
-        chosen = [bool(references), bool(net.strip()), bool(area.strip())]
-        if sum(chosen) != 1:
+        references = [ref.strip() for ref in references or [] if ref.strip()]
+        net = net.strip()
+        highlight_net = highlight_net.strip()
+        if sum([bool(references), bool(net), bool(area.strip())]) != 1:
             raise ValueError("Give exactly one of references, net or area.")
         if background not in _BACKGROUNDS:
             raise ValueError("background must be 'dark' or 'light'.")
@@ -334,60 +375,97 @@ def register(mcp: FastMCP) -> None:
         if not layer_list:
             raise ValueError("layers must name at least one layer.")
         layers = ",".join(layer_list)
+        needs_board = bool(references or net or highlight_net)
+        if saved_file and needs_board:
+            raise ValueError(
+                "saved_file draws an area only; parts, nets and highlights are found "
+                "through the board open in KiCad."
+            )
 
         board: Any = None
-        reason = ""
-        try:
-            board = get_board()
-        except (KiCadConnectionError, KiCadMcpError) as exc:
-            reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        live = board is not None
-        if not live and (references or net.strip() or highlight_net.strip()):
-            raise ValueError(
-                "Finding parts or nets needs this project's board open in KiCad "
-                f"({reason}). Give an area to draw the saved file instead."
-            )
+        reason = "saved_file was asked for"
+        if not saved_file:
+            try:
+                board = get_board()
+            except (KiCadConnectionError, KiCadMcpError) as exc:
+                reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                try:
+                    relation = open_board_relation()
+                except Exception:  # noqa: BLE001
+                    relation = "unknown"
+                if relation not in ("closed", "different"):
+                    raise ValueError(
+                        f"KiCad did not hand over its board ({reason}), and it may have "
+                        "this board open with unsaved edits. Try again, or pass "
+                        "saved_file=True with an area to draw the saved file."
+                    ) from exc
+                if needs_board:
+                    raise ValueError(
+                        "Finding parts or nets needs this project's board open in KiCad "
+                        f"({reason}). Give an area to draw the saved file instead."
+                    ) from exc
+
+        def locate() -> Box:
+            if references:
+                found = [fp for fp in board.get_footprints() if _reference(fp) in references]
+                missing = sorted(set(references) - {_reference(fp) for fp in found})
+                if missing:
+                    raise ValueError(f"Not on the board: {', '.join(missing)}")
+                boxes = _measure(board, found)
+                unsized = sorted(
+                    _reference(fp) for fp, box in zip(found, boxes, strict=True) if box is None
+                )
+                if unsized:
+                    raise ValueError(f"KiCad gave no size for {', '.join(unsized)}.")
+            elif net:
+                items = _net_items(board, net)
+                boxes = _measure(board, items)
+                lost = sum(box is None for box in boxes)
+                if lost:
+                    raise ValueError(
+                        f"KiCad gave no size for {lost} of the {len(items)} items of net {net}."
+                    )
+            else:
+                return parse_area(area)
+            box = _union(b for b in boxes if b is not None)
+            if box is None:
+                raise ValueError(f"Net {net} has no tracks, vias or pads.")
+            m = margin_mm
+            return (box[0] - m, box[1] - m, box[2] + m, box[3] + m)
+
+        def highlight() -> _Overlay | None:
+            return _Overlay(board, _net_items(board, highlight_net)) if highlight_net else None
 
         notes: list[str] = []
         folder = Path(tempfile.mkdtemp(prefix="kicad-mcp-focus-"))
         try:
             overlay: _Overlay | None = None
-            if live:
-
-                def locate() -> Box:
-                    if references:
-                        found, missing = _footprints(board, references)
-                        if missing:
-                            raise ValueError(f"Not on the board: {', '.join(missing)}")
-                        box = _union(_measure(board, found))
-                        what = ", ".join(references)
-                    elif net.strip():
-                        box = _union(_measure(board, _net_items(board, net.strip())))
-                        what = f"net {net.strip()}"
-                    else:
-                        return parse_area(area)
-                    if box is None:
-                        raise ValueError(f"KiCad gave no size for {what}.")
-                    m = margin_mm
-                    return (box[0] - m, box[1] - m, box[2] + m, box[3] + m)
-
-                target = locate()
-                copy = folder / "board.kicad_pcb"
-                board.save_as(str(copy), overwrite=True, include_project=True)
-                if not copy.is_file():
-                    raise RuntimeError("KiCad did not save a copy of the board.")
-                if highlight_net.strip():
-                    overlay = _Overlay()
-                    overlay.add(board, _net_items(board, highlight_net.strip()))
-                    if not overlay:
-                        notes.append(f"Net {highlight_net.strip()} has no tracks, vias or pads.")
-                if locate() != target:
-                    notes.append(
-                        "The board changed while the picture was made; it may not match "
-                        "the board as it is now."
+            if board is not None:
+                # The area and highlight must be those of the copy that is drawn: read
+                # them before and after taking the copy, and take it again on a change.
+                steady = False
+                for attempt in range(_ATTEMPTS):
+                    target, overlay = locate(), highlight()
+                    pcb_file = snapshot(board, folder / f"copy{attempt}")[0]
+                    again = highlight()
+                    steady = locate() == target and (
+                        overlay is None or (again is not None and again.key() == overlay.key())
                     )
-                pcb_file = copy
-                source = "the board open in KiCad, unsaved edits included"
+                    if steady:
+                        break
+                if not steady:
+                    notes.append(
+                        "The board kept changing while the picture was made; the picture, "
+                        "its area and its highlight may not match the board as it is now."
+                    )
+                if overlay is not None and not overlay:
+                    notes.append(f"Net {highlight_net} has no tracks, vias or pads.")
+                if overlay is not None and overlay.unmeasured:
+                    notes.append(
+                        f"{overlay.unmeasured} pad(s) of net {highlight_net} could not be "
+                        "measured and are not outlined."
+                    )
+                source = "the board open in KiCad, unsaved edits included (nothing was saved)"
             else:
                 target = parse_area(area)
                 pcb_file = export_support._get_pcb_file()
@@ -401,10 +479,10 @@ def register(mcp: FastMCP) -> None:
                 notes.append(f"The area was cut to the drawing sheet; asked for {_fmt(target)}.")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            notes.append(f"The temporary copy at {folder} could not be removed.")
 
-        label = "_".join(references or []) or net.strip() or "area"
-        out = _output_path(label)
-        out.write_bytes(png)
+        out = _write_new("_".join(references) or net or "area", png)
         lines = [
             f"Picture: {out}",
             f"Area drawn (x1,y1,x2,y2 mm): {_fmt(drawn)}",
@@ -413,8 +491,8 @@ def register(mcp: FastMCP) -> None:
         ]
         if overlay:
             lines.append(
-                f"Highlighted net {highlight_net.strip()}: {len(overlay.lines)} tracks, "
-                f"{len(overlay.circles)} vias, {len(overlay.boxes)} pads."
+                f"Highlighted net {highlight_net}: {len(overlay.lines) + len(overlay.arcs)} "
+                f"tracks, {len(overlay.circles)} vias, {len(overlay.boxes)} pads."
             )
         lines.extend(notes)
         return ["\n".join(lines), Image(data=png, format="png")]
