@@ -14,8 +14,9 @@ from mcp.server.fastmcp import FastMCP
 
 from ..connection import PERSISTENCE_HINT, board_transaction, get_board
 from ..utils.units import nm_to_mm
-from ..utils.via_resize import blame, check_report, describe, new_findings, set_via_sizes
+from ..utils.via_resize import blame, describe, new_findings, set_via_sizes
 from .board_snapshot import SAVED_SETTINGS_NOTE, snapshot
+from .board_snapshot import run_drc as _drc
 
 _TOLERANCE_NM = 500  # a size filter matches within 0.0005 mm
 _MAX_ROUNDS = 8
@@ -60,19 +61,6 @@ def _where(via: Any) -> str:  # noqa: ANN401
     return (
         f"{net} at ({nm_to_mm(via.position.x):.4g}, {nm_to_mm(via.position.y):.4g}) {via.id.value}"
     )
-
-
-def _drc(board_file: Path, name: str) -> dict[str, Any]:
-    from .validation_reports import _run_check_report
-
-    flags = ["--output", "{report}", "--format", "json", "--severity-all", "--refill-zones"]
-    _path, report, error = _run_check_report(
-        "DRC", [["pcb", "drc", *flags, "--exit-code-violations", str(board_file)]],
-        board_file.with_name(f"{name}.json"),
-    )  # fmt: skip
-    if report is None:
-        raise RuntimeError(error or "KiCad wrote no DRC report")
-    return check_report(cast(dict[str, Any], report))
 
 
 def register(mcp: FastMCP) -> None:

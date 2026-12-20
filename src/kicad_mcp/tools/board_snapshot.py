@@ -74,3 +74,32 @@ def snapshot(
         (folder / "board.kicad_dru").write_bytes(rules)
     identity = (document.SerializeToString(deterministic=True), text, project, rules)
     return copy, text, identity
+
+
+def write_copy(folder: Path, text: str, project: bytes | None, rules: bytes | None) -> Path:
+    """Write a board text with the given project settings and rules into ``folder``."""
+    folder.mkdir()
+    copy = folder / "board.kicad_pcb"
+    copy.write_text(text, encoding="utf-8")
+    if project is not None:
+        (folder / "board.kicad_pro").write_bytes(project)
+    if rules is not None:
+        (folder / "board.kicad_dru").write_bytes(rules)
+    return copy
+
+
+def run_drc(board_file: Path, name: str) -> dict[str, Any]:
+    """KiCad's DRC report (JSON, all severities, zones refilled) for a board copy."""
+    from typing import cast
+
+    from ..utils.via_resize import check_report
+    from .validation_reports import _run_check_report
+
+    flags = ["--output", "{report}", "--format", "json", "--severity-all", "--refill-zones"]
+    _path, report, error = _run_check_report(
+        "DRC", [["pcb", "drc", *flags, "--exit-code-violations", str(board_file)]],
+        board_file.with_name(f"{name}.json"),
+    )  # fmt: skip
+    if report is None:
+        raise RuntimeError(error or "KiCad wrote no DRC report")
+    return check_report(cast(dict[str, Any], report))
