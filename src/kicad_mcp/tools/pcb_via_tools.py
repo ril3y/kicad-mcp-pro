@@ -103,6 +103,11 @@ def register(mcp: FastMCP) -> None:
         When two resized vias block each other, the later one in board order gives
         way. Vias with per-layer sizes and locked vias are left alone.
 
+        The check uses the project settings and custom rules as last saved on disk
+        (nothing is saved by this tool); Board Setup changes not yet saved are not
+        applied. Save intended Board Setup changes first (pcb_save), and keep the
+        final refill and DRC on the board.
+
         dry_run=True (the default) changes nothing and lists each via as fitting
         (at which size) or blocked (by what). dry_run=False checks the same way,
         makes sure the board did not change during the check, then resizes only the

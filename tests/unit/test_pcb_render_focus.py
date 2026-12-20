@@ -53,6 +53,7 @@ class Board:
     def __init__(self, folder: Path | None = None) -> None:
         self.folder = folder or Path(".")
         self.unmeasurable: set[str] = set()
+        self.unmeasurable_pads = False
         self.on_snapshot: Any = lambda n: None
         self.snapshots = 0
         self.footprints = [Footprint("U18", (40, 50, 50, 56)), Footprint("R1", (60, 50, 62, 51))]
@@ -81,6 +82,8 @@ class Board:
         if isinstance(items, list):
             return [self.get_item_bounding_box(item) for item in items]
         if isinstance(items, Footprint) and _ref(items) in self.unmeasurable:
+            return None
+        if isinstance(items, Pad) and self.unmeasurable_pads:
             return None
         if isinstance(items, Track):
             xs = sorted((items.start.x, items.end.x))
@@ -309,6 +312,13 @@ async def test_notes_and_refusals(
     rerouted, _ = await _call(server, {"area": "30,30,70,50", "highlight_net": "SIG"})
     assert "kept changing" in rerouted
     board.on_snapshot = lambda n: None
+
+    board.net_items["PADS"] = [Pad((1, 1, 2, 2))]
+    board.unmeasurable_pads = True
+    pads, _ = await _call(server, {"area": "30,30,70,50", "highlight_net": "PADS"})
+    assert "1 pad(s) of net PADS could not be measured" in pads
+    assert "has no tracks, vias or pads" not in pads
+    board.unmeasurable_pads = False
 
     board.footprints.append(Footprint("R2", (70, 50, 72, 51)))
     board.unmeasurable = {"R2"}

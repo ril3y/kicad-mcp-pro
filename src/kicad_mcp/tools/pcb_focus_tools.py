@@ -18,6 +18,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+import structlog
 from kipy.proto.common.types import KiCadObjectType
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.utilities.types import Image
@@ -45,6 +46,7 @@ _HIGHLIGHT = (255, 64, 255)
 _MAX_AREA_MM = 2000.0
 _DEFAULT_LAYERS = "F.Cu,F.SilkS,F.Mask,Edge.Cuts"
 _ATTEMPTS = 2
+_logger = structlog.get_logger(__name__)
 
 
 def _mm(value: Any) -> float:  # noqa: ANN401 - kipy nm integer
@@ -458,7 +460,7 @@ def register(mcp: FastMCP) -> None:
                         "The board kept changing while the picture was made; the picture, "
                         "its area and its highlight may not match the board as it is now."
                     )
-                if overlay is not None and not overlay:
+                if overlay is not None and not overlay and not overlay.unmeasured:
                     notes.append(f"Net {highlight_net} has no tracks, vias or pads.")
                 if overlay is not None and overlay.unmeasured:
                     notes.append(
@@ -479,6 +481,8 @@ def register(mcp: FastMCP) -> None:
                 notes.append(f"The area was cut to the drawing sheet; asked for {_fmt(target)}.")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+            if folder.exists():
+                _logger.warning("focus_copy_not_removed", folder=str(folder))
         if folder.exists():
             notes.append(f"The temporary copy at {folder} could not be removed.")
 
