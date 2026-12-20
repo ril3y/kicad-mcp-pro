@@ -88,6 +88,8 @@ class _Board:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         self.text = _MEMORY
+        self.reads = 0
+        self.on_read: Any = lambda n: None
 
     @property
     def document(self) -> Any:  # noqa: ANN401
@@ -98,6 +100,8 @@ class _Board:
         return doc
 
     def get_as_string(self) -> str:
+        self.reads += 1
+        self.on_read(self.reads)
         return self.text
 
     def save_as(self, *args: Any) -> None:  # noqa: ANN401
@@ -150,8 +154,12 @@ async def test_the_preview_lists_copper_footprints_and_the_drc_difference(
     assert "+ track 0.2 mm on B.Cu (8, 8)-(9, 8) t2" in text
     assert "R1 (fp-r1): moved 2.000 mm from (10, 20) to (12, 20)" in text
     assert "C1 (fp-c1): flipped from F.Cu to B.Cu" in text
+    assert 'pcb_render_focus(references=["C1", "R1"])' in text
     assert "INCOMPLETE: 1 item(s) of the saved file and 1 of the board in memory" in text
-    assert "Changed area (x1,y1,x2,y2 mm): -1.00,-1.00,31.00,41.00" in text
+    assert (
+        "Changed area (x1,y1,x2,y2 mm; copper and footprint anchors): -1.12,-1.12,31.00,41.00"
+        in text
+    )
     assert "3 NEW DRC finding(s)" not in text
     assert "2 NEW DRC finding(s): look before saving. 1 gone." in text
     assert "Unconnected: 1 saved, 2 with the edits." in text
@@ -193,7 +201,7 @@ async def test_a_drc_that_fails_and_a_missing_saved_file_are_reported(
 
     monkeypatch.setattr(pcb_preview_tools, "run_drc", broken)
     text = await call_tool_text(server, "pcb_preview_change", {})
-    assert "DRC could not be compared: KiCad wrote no DRC report" in text
+    assert "DRC not compared: KiCad wrote no DRC report" in text
     assert "R1 (fp-r1): moved" in text
 
     (tmp_path / "pcb.kicad_pcb").unlink()
@@ -202,3 +210,127 @@ async def test_a_drc_that_fails_and_a_missing_saved_file_are_reported(
     assert "must be 0 or more" in await call_tool_text(
         server, "pcb_preview_change", {"max_listed": -1}
     )
+
+
+@pytest.mark.anyio
+async def test_a_drc_failure_without_a_message_or_on_one_side_gives_no_verdict(
+    preview: tuple[Any, _Board, list[Path]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kicad_mcp.tools import pcb_preview_tools
+
+    server, _board, _checked = preview
+
+    def silent(board_file: Path, name: str) -> dict[str, Any]:
+        raise RuntimeError()
+
+    monkeypatch.setattr(pcb_preview_tools, "run_drc", silent)
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "DRC not compared: RuntimeError" in text and "No new DRC findings" not in text
+
+    def one_side(board_file: Path, name: str) -> dict[str, Any]:
+        if name.startswith("memory"):
+            raise OSError("kicad-cli crashed")
+        return {"violations": [], "unconnected_items": []}
+
+    monkeypatch.setattr(pcb_preview_tools, "run_drc", one_side)
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "DRC not compared: kicad-cli crashed" in text and "No new DRC" not in text
+
+
+@pytest.mark.anyio
+async def test_a_missing_project_file_gives_no_drc_verdict_but_still_the_changes(
+    preview: tuple[Any, _Board, list[Path]], tmp_path: Path
+) -> None:
+    server, _board, checked = preview
+    (tmp_path / "pcb.kicad_pro").unlink()
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "DRC not compared: the project file (.kicad_pro) is missing" in text
+    assert "R1 (fp-r1): moved" in text and not checked
+
+
+@pytest.mark.anyio
+async def test_repeated_uuids_on_either_side_are_refused(
+    preview: tuple[Any, _Board, list[Path]], tmp_path: Path
+) -> None:
+    server, board, _checked = preview
+    twice = _SAVED.replace('(uuid "fp-c1")', '(uuid "fp-r1")')  # C1 and R1 share an ID
+    (tmp_path / "pcb.kicad_pcb").write_text(twice, encoding="utf-8")
+    board.text = twice.replace(_V1_PAIRS, _V1_PAIRS.replace("0.2", "0.3"))
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "in the saved file more than one item has the same UUID (fp-r1)" in text
+
+    (tmp_path / "pcb.kicad_pcb").write_text(_SAVED, encoding="utf-8")
+    board.text = _SAVED.replace('(uuid "t1")', '(uuid "v2")')
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "in the board in memory more than one item has the same UUID (v2)" in text
+
+
+@pytest.mark.anyio
+async def test_an_arc_change_is_described_and_its_whole_sweep_is_in_the_area(
+    preview: tuple[Any, _Board, list[Path]], tmp_path: Path
+) -> None:
+    server, board, _checked = preview
+    arc = (
+        '\t(arc (start 10 20) (mid 20 10) (end 30 20) (width 0.2) (layer "F.Cu") (net "A")'
+        ' (uuid "a1"))\n'
+    )
+    saved = _SAVED.replace("\t(via (at 8 8)", arc + "\t(via (at 8 8)")
+    (tmp_path / "pcb.kicad_pcb").write_text(saved, encoding="utf-8")
+    board.text = saved.replace("(mid 20 10)", "(mid 20 30)")
+    text = await call_tool_text(server, "pcb_preview_change", {"drc": False})
+    assert (
+        "~ arc 0.2 mm on F.Cu (10, 20) through (20, 10) to (30, 20) -> "
+        "arc 0.2 mm on F.Cu (10, 20) through (20, 30) to (30, 20) a1"
+    ) in text
+    assert "Changed area (x1,y1,x2,y2 mm; copper): 8.90,8.90,31.10,31.10" in text
+
+
+@pytest.mark.anyio
+async def test_a_change_during_the_check_marks_the_result_stale(
+    preview: tuple[Any, _Board, list[Path]], tmp_path: Path
+) -> None:
+    server, board, _checked = preview
+
+    def edit_during_drc(n: int) -> None:
+        if n == 2:  # the read that confirms the result
+            board.text = _MEMORY.replace("(at 8 8)", "(at 8 9)")
+
+    board.on_read = edit_during_drc
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "STALE: the board, its saved file" in text
+    assert "not trusted (stale)" in text and "look before saving" not in text
+
+    board.reads, board.text, board.on_read = 0, _MEMORY, lambda n: None
+    saves = iter(range(100))
+
+    def saving(n: int) -> None:  # the saved file changes during every read
+        (tmp_path / "pcb.kicad_pcb").write_text(_SAVED + f";{next(saves)}\n", encoding="utf-8")
+
+    board.on_read = saving
+    text = await call_tool_text(server, "pcb_preview_change", {})
+    assert "kept changing while the board was read; nothing was compared" in text
+
+
+@pytest.mark.anyio
+async def test_the_configured_board_is_the_saved_file_and_a_different_name_is_refused(
+    preview: tuple[Any, _Board, list[Path]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from kicad_mcp.tools import pcb_preview_tools
+
+    server, _board, _checked = preview
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "pcb.kicad_pcb").write_text(_MEMORY, encoding="utf-8")  # same as memory
+    monkeypatch.setattr(
+        pcb_preview_tools, "get_config", lambda: SimpleNamespace(pcb_file=sub / "pcb.kicad_pcb")
+    )
+    text = await call_tool_text(server, "pcb_preview_change", {"drc": False})
+    assert f"compared with {sub / 'pcb.kicad_pcb'}" in text and "Copper: 0 added" in text
+
+    monkeypatch.setattr(
+        pcb_preview_tools, "get_config", lambda: SimpleNamespace(pcb_file=sub / "other.kicad_pcb")
+    )
+    text = await call_tool_text(server, "pcb_preview_change", {"drc": False})
+    assert "KiCad has pcb.kicad_pcb open, but the configured board is" in text

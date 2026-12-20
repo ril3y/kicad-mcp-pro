@@ -9,16 +9,19 @@ listed. Nothing is saved and the board is not changed.
 
 from __future__ import annotations
 
+import math
 import shutil
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from ..config import get_config
 from ..connection import get_board
-from ..utils.board_copper import CopperItem, NetChange, diff_copper, duplicates, parse_copper
+from ..utils.board_copper import CopperItem, NetChange, diff_copper, parse_copper
 from ..utils.board_footprints import (
     FootprintChanges,
     Placement,
@@ -30,15 +33,33 @@ from ..utils.via_resize import new_findings
 from .board_snapshot import SAVED_SETTINGS_NOTE, run_drc, snapshot, write_copy
 
 Box = tuple[float, float, float, float]
+Point = tuple[float, float]
 
 _MARGIN_MM = 1.0
+_ATTEMPTS = 2
 
 
 def _saved_board(board: Any) -> Path:  # noqa: ANN401 - kipy Board
+    """The saved file of the open board.
+
+    KiCad gives the board's file name and the project folder, not the board's own
+    folder, so the configured board file is used when there is one; it must have the
+    open board's name.
+    """
     document = board.document
-    if not document.board_filename or not document.project.path:
+    name = str(document.board_filename)
+    if not name or not document.project.path:
         raise ValueError("The open board has not been saved yet, so there is nothing to compare.")
-    return Path(str(document.project.path)) / str(document.board_filename)
+    configured = get_config().pcb_file
+    if configured:
+        path = Path(configured)
+        if path.name != name:
+            raise ValueError(
+                f"KiCad has {name} open, but the configured board is {path}; "
+                "use kicad_set_project for the open board."
+            )
+        return path
+    return Path(str(document.project.path)) / name
 
 
 def _tally(items: list[CopperItem]) -> str:
@@ -47,17 +68,68 @@ def _tally(items: list[CopperItem]) -> str:
     return f"{len(tracks)} track(s) {length:.2f} mm, {len(items) - len(tracks)} via(s)"
 
 
+def _p(point: tuple[float, float]) -> str:
+    return f"({point[0]:g}, {point[1]:g})"
+
+
 def _where(item: CopperItem) -> str:
     if item.kind == "via":
-        extra = "" if not item.sizes else " " + ",".join(f"{k} {v:g}" for k, v in item.sizes)
-        return (
-            f"via {item.width:g}/{item.drill:g} mm{extra} {item.layer} "
-            f"at ({item.start[0]:g}, {item.start[1]:g})"
+        extra = "".join(f", {k} {v:g}" for k, v in item.sizes)
+        drills = "".join(
+            f", backdrill {kind} {size:g} {a}-{b}" for kind, size, a, b in item.backdrills
         )
-    return (
-        f"{item.kind} {item.width:g} mm on {item.layer} ({item.start[0]:g}, {item.start[1]:g})"
-        f"-({item.end[0]:g}, {item.end[1]:g})"
-    )
+        return (
+            f"via {item.width:g}/{item.drill:g} mm{extra}{drills} {item.layer} at {_p(item.start)}"
+        )
+    if item.kind == "arc" and item.mid is not None:
+        return (
+            f"arc {item.width:g} mm on {item.layer} {_p(item.start)} through "
+            f"{_p(item.mid)} to {_p(item.end)}"
+        )
+    return f"{item.kind} {item.width:g} mm on {item.layer} {_p(item.start)}-{_p(item.end)}"
+
+
+def _arc_box(start: Point, mid: Point, end: Point) -> Box:
+    """Bounds of the arc from ``start`` through ``mid`` to ``end`` (its centre line)."""
+    (sx, sy), (mx, my), (ex, ey) = start, mid, end
+    d = 2 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my))
+    xs, ys = [sx, mx, ex], [sy, my, ey]
+    if abs(d) > 1e-12:
+        s2, m2, e2 = sx**2 + sy**2, mx**2 + my**2, ex**2 + ey**2
+        ux = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d
+        uy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d
+        r = math.hypot(sx - ux, sy - uy)
+        a0 = math.atan2(sy - uy, sx - ux)
+        turn = 2 * math.pi
+        sweep = (math.atan2(ey - uy, ex - ux) - a0) % turn
+        if (math.atan2(my - uy, mx - ux) - a0) % turn > sweep:
+            sweep -= turn
+        for k in range(4):  # the arc's extremes along x and y, where it passes them
+            angle = k * math.pi / 2
+            passed = (angle - a0) % turn <= sweep if sweep >= 0 else (a0 - angle) % turn <= -sweep
+            if passed:
+                xs.append(ux + r * math.cos(angle))
+                ys.append(uy + r * math.sin(angle))
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _item_box(item: CopperItem) -> Box:
+    """Bounds of a track, arc or via, its width included."""
+    if item.kind == "via":
+        r = max([item.width, *(v for _k, v in item.sizes)]) / 2
+        x, y = item.start
+        return (x - r, y - r, x + r, y + r)
+    if item.kind == "arc" and item.mid is not None:
+        box = _arc_box(item.start, item.mid, item.end)
+    else:
+        box = (
+            min(item.start[0], item.end[0]),
+            min(item.start[1], item.end[1]),
+            max(item.start[0], item.end[0]),
+            max(item.start[1], item.end[1]),
+        )
+    h = item.width / 2
+    return (box[0] - h, box[1] - h, box[2] + h, box[3] + h)
 
 
 def _net_lines(net: str, change: NetChange, max_listed: int) -> list[str]:
@@ -88,25 +160,32 @@ def _finding(entry: dict[str, Any]) -> str:
 
 
 def _changed_area(copper: dict[str, NetChange], footprints: FootprintChanges) -> Box | None:
-    points: list[tuple[float, float]] = []
+    """Bounds of every changed track, arc and via (before and after) and of the
+    anchors of changed footprints, plus a margin."""
+    boxes: list[Box] = []
     for change in copper.values():
         for item in [*change.added, *change.removed, *(x for pair in change.changed for x in pair)]:
-            points += [item.start, item.end]
+            boxes.append(_item_box(item))
     placements: list[Placement] = [
         *footprints.added,
         *footprints.removed,
         *(x for pair in footprints.changed for x in pair),
     ]
-    points += [(p.x, p.y) for p in placements]
-    if not points:
+    boxes += [(p.x, p.y, p.x, p.y) for p in placements]
+    if not boxes:
         return None
     m = _MARGIN_MM
     return (
-        min(p[0] for p in points) - m,
-        min(p[1] for p in points) - m,
-        max(p[0] for p in points) + m,
-        max(p[1] for p in points) + m,
+        min(b[0] for b in boxes) - m,
+        min(b[1] for b in boxes) - m,
+        max(b[2] for b in boxes) + m,
+        max(b[3] for b in boxes) + m,
     )
+
+
+def _repeated(copper: list[CopperItem], placements: list[Placement]) -> list[str]:
+    counts = Counter([c.uuid for c in copper] + [p.uuid for p in placements])
+    return sorted(uuid for uuid, n in counts.items() if n > 1)
 
 
 def _listed(title: str, lines: list[str], max_listed: int) -> list[str]:
@@ -132,10 +211,13 @@ def register(mcp: FastMCP) -> None:
         footprints added, removed, moved, turned or flipped, all matched by UUID.
         With drc=True, KiCad's DRC runs on a copy of each (zones refilled, the same
         saved project settings and custom rules) and only the findings that are new
-        or gone are listed, with the unconnected counts before and after. Use it to
-        accept or reject a batch of edits before saving. Reads only: nothing is
-        saved and the board is not changed. Zones, graphics and text are not listed
-        as changes, but their effect shows in the DRC.
+        or gone are listed, with the unconnected counts before and after. Findings
+        are matched by type, message (rule and gap) and items, not by position, so
+        one that is only moved is not listed. Use it to accept or reject a batch of
+        edits before saving. Reads only: nothing is saved and the board is not
+        changed. Zones, graphics and text are not listed as changes, but their
+        effect shows in the DRC. A result is marked STALE when the board or its
+        files changed while it was checked.
 
         Args:
             drc: Run the DRC on both (about twice the time of one DRC).
@@ -152,8 +234,19 @@ def register(mcp: FastMCP) -> None:
 
         work = Path(tempfile.mkdtemp(prefix="kicad-mcp-preview-"))
         try:
-            memory_copy, memory_text, identity = snapshot(board, work / "memory")
-            saved_text = saved_path.read_text(encoding="utf-8")
+            # The pair compared must be one state: the saved file is read before and
+            # after the board in memory is taken, and taken again if a save fell between.
+            for attempt in range(_ATTEMPTS):
+                saved_bytes = saved_path.read_bytes()
+                memory_copy, memory_text, identity = snapshot(board, work / f"memory{attempt}")
+                if saved_path.read_bytes() == saved_bytes:
+                    break
+            else:
+                return (
+                    f"The saved file {saved_path} kept changing while the board was read; "
+                    "nothing was compared. Run pcb_preview_change again."
+                )
+            saved_text = saved_bytes.decode("utf-8")
             saved_copy = write_copy(work / "saved", saved_text, identity[2], identity[3])
 
             try:
@@ -163,26 +256,49 @@ def register(mcp: FastMCP) -> None:
                 new_fp, new_fp_bad = parse_footprints(memory_text, "the board in memory")
             except ValueError as exc:
                 return f"Could not read the boards: {exc}"
-            repeated = duplicates(old) + duplicates(new)
-            if repeated:
-                return (
-                    "Cannot compare by UUID: more than one item has the same UUID "
-                    f"({', '.join(repeated[:10])}). Nothing was compared."
-                )
+            for where, repeated in (
+                ("the saved file", _repeated(old, old_fp)),
+                ("the board in memory", _repeated(new, new_fp)),
+            ):
+                if repeated:
+                    return (
+                        f"Cannot compare by UUID: in {where} more than one item has the same "
+                        f"UUID ({', '.join(repeated[:10])}). Nothing was compared."
+                    )
             copper = diff_copper(old, new)
             footprints = diff_footprints(old_fp, new_fp)
 
             before: dict[str, Any] = {}
             after: dict[str, Any] = {}
+            drc_ok = False
             drc_error = ""
-            if drc:
+            if drc and identity[2] is None:
+                drc_error = (
+                    "the project file (.kicad_pro) is missing, so a DRC would not use the "
+                    "board's net classes and rules. Save the board once (pcb_save)."
+                )
+            elif drc:
                 try:
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         saved_job = pool.submit(run_drc, saved_copy, "saved-drc")
                         memory_job = pool.submit(run_drc, memory_copy, "memory-drc")
                         before, after = saved_job.result(), memory_job.result()
-                except (RuntimeError, ValueError, OSError) as exc:
-                    drc_error = str(exc)
+                    drc_ok = True
+                except Exception as exc:  # noqa: BLE001 - any failure: no verdict
+                    drc_error = str(exc) or type(exc).__name__
+
+            # Still the same pair? A change during the check makes the result stale.
+            stale = ""
+            try:
+                recheck = snapshot(board, work / "recheck")[2]
+                if recheck != identity or saved_path.read_bytes() != saved_bytes:
+                    stale = (
+                        "STALE: the board, its saved file, project settings or rules changed "
+                        "while it was checked. This result is not for the board as it is now; "
+                        "run pcb_preview_change again before saving."
+                    )
+            except Exception as exc:  # noqa: BLE001
+                stale = f"STALE: the board could not be read again to confirm the result ({exc})."
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -191,7 +307,9 @@ def register(mcp: FastMCP) -> None:
             wanted = set(nets)
             shown = {net: change for net, change in copper.items() if net in wanted}
 
-        lines = ["Unsaved edits: the board open in KiCad compared with " + saved_path.name + "."]
+        lines = [f"Unsaved edits: the board open in KiCad compared with {saved_path}."]
+        if stale:
+            lines.append(stale)
         if old_bad or new_bad or old_fp_bad or new_fp_bad:
             lines.append(
                 f"INCOMPLETE: {old_bad + old_fp_bad} item(s) of the saved file and "
@@ -209,23 +327,34 @@ def register(mcp: FastMCP) -> None:
         area = _changed_area(copper, footprints)
         if area is not None:
             text = ",".join(f"{v:.2f}" for v in area)
+            anchors = " and footprint anchors" if footprints.added or footprints.changed else ""
             lines.append(
-                f"Changed area (x1,y1,x2,y2 mm): {text}. See it with "
+                f"Changed area (x1,y1,x2,y2 mm; copper{anchors}): {text}. See it with "
                 f'pcb_render_focus(area="{text}").'
+            )
+        refs = sorted(
+            {p.reference for p in footprints.added if p.reference}
+            | {new_p.reference for _old_p, new_p in footprints.changed if new_p.reference}
+        )
+        if refs:
+            shown_refs = ", ".join(f'"{r}"' for r in refs[:20])
+            lines.append(
+                f"Footprints as they are now: pcb_render_focus(references=[{shown_refs}])."
             )
 
         if drc_error:
-            lines.append(f"DRC could not be compared: {drc_error}")
-        elif drc:
+            lines.append(f"DRC not compared: {drc_error}")
+        elif drc_ok:
             appeared = new_findings(before, after)
             went = new_findings(after, before)
             open_before = len(before.get("unconnected_items") or [])
             open_after = len(after.get("unconnected_items") or [])
-            verdict = (
-                "No new DRC findings."
-                if not appeared
-                else f"{len(appeared)} NEW DRC finding(s): look before saving."
-            )
+            if stale:
+                verdict = f"{len(appeared)} new DRC finding(s), not trusted (stale)."
+            elif appeared:
+                verdict = f"{len(appeared)} NEW DRC finding(s): look before saving."
+            else:
+                verdict = "No new DRC findings."
             lines.append(
                 f"DRC (zones refilled on both copies): {verdict} {len(went)} gone. "
                 f"Unconnected: {open_before} saved, {open_after} with the edits. "
