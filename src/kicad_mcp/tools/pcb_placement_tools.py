@@ -67,23 +67,22 @@ def register(mcp: FastMCP) -> None:
             return f"Footprint '{reference}' was not found on the active board."
 
         footprint.position = Vector2.from_xy_mm(x_mm, y_mm)
-        if rotation_deg is None:
-            pass
-        elif hasattr(footprint, "angle"):
+        if rotation_deg is not None:
+            # kipy's orientation setter calls ``.normalize180()`` on its argument
+            # (board_types.py:1769), so it must be an Angle, not a raw float.
+            name = "angle" if hasattr(footprint, "angle") else "orientation"
             try:
-                footprint.angle = Angle.from_degrees(rotation_deg)
+                if not hasattr(footprint, name):
+                    raise AttributeError(f"the footprint has no {name}")
+                setattr(footprint, name, Angle.from_degrees(rotation_deg))
             except (AttributeError, TypeError) as exc:
-                # Same narrow scope as the text-angle site above — see that
-                # comment for the full rationale.
-                logger.debug("footprint_angle_not_supported", error=str(exc))
-        elif hasattr(footprint, "orientation"):
-            try:
-                # kipy's orientation setter calls ``.normalize180()`` on its
-                # argument (board_types.py:1769) — must be an Angle, not a
-                # raw float.
-                footprint.orientation = Angle.from_degrees(rotation_deg)
-            except (AttributeError, TypeError) as exc:
-                logger.debug("footprint_orientation_not_supported", error=str(exc))
+                # Nothing has been sent to KiCad yet, so the board is unchanged.
+                logger.debug("footprint_rotation_not_supported", error=str(exc))
+                return (
+                    f"Footprint '{reference}' was not moved: its rotation could not be set "
+                    f"to {rotation_deg} deg ({exc}). Try again without rotation_deg to move it "
+                    "and keep its rotation."
+                )
         with board_transaction() as board:
             board.update_items([cast(BoardItem, footprint)])
         turned = (

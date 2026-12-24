@@ -246,6 +246,36 @@ async def test_pcb_move_footprint_keeps_rotation_unless_given(mock_board) -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("attr", ["orientation", "angle"])
+async def test_pcb_move_footprint_refuses_when_rotation_is_rejected(mock_board, attr) -> None:
+    """A rotation KiCad's types reject must not be reported as set, nor half-applied."""
+
+    def _reject(self, value) -> None:  # type: ignore[no-untyped-def]
+        raise TypeError("rotation not accepted")
+
+    footprint_type = type(
+        "_RejectingFootprint",
+        (),
+        {attr: property(lambda self: SimpleNamespace(degrees=180.0), _reject)},
+    )
+    footprint = footprint_type()
+    footprint.reference_field = SimpleNamespace(text=SimpleNamespace(value="R1"))
+    footprint.position = None
+    mock_board.get_footprints.return_value = [footprint]
+    server = build_server("pcb")
+
+    result = await call_tool_text(
+        server,
+        "pcb_move_footprint",
+        {"reference": "R1", "x_mm": 12.0, "y_mm": 6.0, "rotation_deg": 0.0},
+    )
+    assert "was not moved" in result
+    assert "rotation not accepted" in result
+    assert "rotation set" not in result
+    mock_board.update_items.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_pcb_move_footprint_propagates_non_kipy_setter_errors(
     mock_board,
 ) -> None:
