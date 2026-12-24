@@ -55,15 +55,21 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @requires_kicad_running
     def pcb_move_footprint(
-        reference: str, x_mm: float, y_mm: float, rotation_deg: float = 0.0
+        reference: str, x_mm: float, y_mm: float, rotation_deg: float | None = None
     ) -> str:
-        """Move a footprint to an absolute location."""
+        """Move a footprint to an absolute location.
+
+        The footprint keeps its current rotation unless ``rotation_deg`` is given;
+        pass it only to turn the footprint as well (0 sets it to 0 degrees).
+        """
         footprint = _find_footprint_by_reference(reference)
         if footprint is None:
             return f"Footprint '{reference}' was not found on the active board."
 
         footprint.position = Vector2.from_xy_mm(x_mm, y_mm)
-        if hasattr(footprint, "angle"):
+        if rotation_deg is None:
+            pass
+        elif hasattr(footprint, "angle"):
             try:
                 footprint.angle = Angle.from_degrees(rotation_deg)
             except (AttributeError, TypeError) as exc:
@@ -80,7 +86,12 @@ def register(mcp: FastMCP) -> None:
                 logger.debug("footprint_orientation_not_supported", error=str(exc))
         with board_transaction() as board:
             board.update_items([cast(BoardItem, footprint)])
-        return f"Moved footprint '{reference}' to ({x_mm}, {y_mm}) mm. {_PERSISTENCE_HINT}"
+        turned = (
+            "rotation unchanged" if rotation_deg is None else f"rotation set to {rotation_deg} deg"
+        )
+        return (
+            f"Moved footprint '{reference}' to ({x_mm}, {y_mm}) mm, {turned}. {_PERSISTENCE_HINT}"
+        )
 
     @mcp.tool()
     @requires_kicad_running

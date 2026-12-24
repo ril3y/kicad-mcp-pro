@@ -203,6 +203,49 @@ async def test_pcb_move_footprint_applies_rotation_via_orientation_setter(
 
 
 @pytest.mark.anyio
+async def test_pcb_move_footprint_keeps_rotation_unless_given(mock_board) -> None:
+    """A plain move keeps the footprint's rotation; rotation_deg=0 still sets 0."""
+
+    class _TurnedFootprint:
+        def __init__(self) -> None:
+            self.reference_field = SimpleNamespace(text=SimpleNamespace(value="R1"))
+            self.position = None
+            self.sets: list[float] = []
+            self._orientation = SimpleNamespace(degrees=180.0)
+
+        @property
+        def orientation(self):  # type: ignore[no-untyped-def]
+            return self._orientation
+
+        @orientation.setter
+        def orientation(self, value) -> None:  # type: ignore[no-untyped-def]
+            value.normalize180()
+            self.sets.append(value.degrees)
+            self._orientation = value
+
+    footprint = _TurnedFootprint()
+    mock_board.get_footprints.return_value = [footprint]
+    server = build_server("pcb")
+
+    result = await call_tool_text(
+        server, "pcb_move_footprint", {"reference": "R1", "x_mm": 12.0, "y_mm": 6.0}
+    )
+    assert "rotation unchanged" in result
+    assert footprint.sets == []
+    assert footprint.orientation.degrees == pytest.approx(180.0)
+    assert footprint.position is not None
+
+    result = await call_tool_text(
+        server,
+        "pcb_move_footprint",
+        {"reference": "R1", "x_mm": 12.0, "y_mm": 6.0, "rotation_deg": 0.0},
+    )
+    assert "rotation set to 0.0 deg" in result
+    assert footprint.sets == [pytest.approx(0.0)]
+    assert mock_board.update_items.call_count == 2
+
+
+@pytest.mark.anyio
 async def test_pcb_move_footprint_propagates_non_kipy_setter_errors(
     mock_board,
 ) -> None:
